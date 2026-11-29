@@ -25,12 +25,13 @@ Measured per worktree on Windows 11, ReFS:
 | DOTS, code only | 1.1 GiB · 0.2 s + 61 s | 100 MiB · 9 s | 583 MiB · **2.0×** |
 | production, 41.5k files, 25 GiB Library | ~31 GiB (estimated) | 405 MiB · 34–40 s | 2.50–2.64 GiB · **~12×** |
 
-The first four are Unity 6000.7, "work" being a first open plus 100 scripted
-code and material edits. The fifth is Unity 6000.6 with four agent-driven
+The first four are Unity 6000.7.0b3, "work" being a first open, 50 scripted code
+edits and 50 material edits (3 on the DOTS project, all it has). The fifth is Unity 6000.6 with four agent-driven
 editors compiling and running tests in parallel. All are measured by
 physical-cluster overlap (`uwt measure`). Four editors compiling and running
 tests at once on the first four projects ended within 2% of the scripted figures or below them
-(2.01–2.02 GiB on the 41k-file project).
+(2.01–2.02 GiB on the 41k-file project). Other editor versions are under
+"Unity versions" below.
 
 A hydrated worktree opens with 0–6 assets imported, against 4,035–23,451 cold.
 That is not a free open: the first one compiles every script assembly and
@@ -42,8 +43,8 @@ that is the editors contending with each other, not the clone: on the 41k-file
 project one editor alone spends 39 s in `CompileScripts` and 7 s in
 `ImportOutOfDateAssets`, four at once 160–168 s and 17–41 s. Still much faster
 than a cold import, but budget minutes, not seconds, and stagger first opens
-when disk or CPU is tight. As a range: 42–66 s for one editor alone on the
-test projects, up to ~7 minutes with four at once on the production one.
+when disk or CPU is tight. As a range: 36–104 s for one editor alone on the
+four projects above, up to ~7 minutes with four at once on the production one.
 
 The 0–6 figure assumes a golden seeded from a clean checkout. The Library is
 imported from the donor's working tree, so whatever the worktree does not
@@ -53,12 +54,16 @@ checkout near the branches you will work on. `Search` is denied too, so the
 editor rebuilds its index in the background after the refresh; that is
 separate from the first-open times above.
 
-The first open is also where the private cost comes from. The largest item is
-usually `PackageCache`: Unity re-creates a fixed set of large package binaries
-(executables in `~` folders such as `com.unity.ai.assistant/RelayApp~/relay_win.exe`)
-byte-identical but in fresh blocks, 0.8–1.0 GiB on projects that carry them
-and nothing on projects that do not. Then `Bee` and `BurstCache` regenerating
-(~0.3 and 0.2–0.4 GiB). After that, code, material, shader, prefab and scene
+The first open is also where the private cost comes from: `Bee` and
+`BurstCache` regenerating (~0.3 and 0.2–0.4 GiB). Up to 6000.7.0b3 the largest
+item was usually `PackageCache`: Unity re-created a fixed set of large package
+binaries (executables in `~` folders such as
+`com.unity.ai.assistant/RelayApp~/relay_win.exe`) byte-identical but in fresh
+blocks, 0.3–1.0 GiB on projects that carry them. On 6000.7.0b10, with
+`Library/PackageManager` cloned, it re-creates none: the monorepo project's
+`PackageCache` stayed at 139 MiB through the first open, which cost 416 MiB
+against 729 on b3, and the worktree ended the same work at 1.02 GiB (16×).
+After that, code, material, shader, prefab and scene
 edits grow a worktree slowly
 (+17 to +77 MiB over a second open and 250 edits).
 
@@ -118,21 +123,39 @@ outcomes apart:
 | Outcome | Record |
 |---|---|
 | Library cloned from the golden | `ok`, `value.action` = `hydrated` |
-| A Library was already there | `ok`, `value.action` = `kept`; `value.library` is `uwt` or `other` |
+| A Library was already there | `ok`, `value.action` = `kept`; `value.library` is `uwt` or `other`; `value.foreign_build_state` lists build state made in another checkout (below), empty when there is none |
 | No snapshot yet | `error`, exit 2, `reason` = `no_golden` |
 | Editor has the project open | `error`, exit 3, `reason` = `editor_busy` |
 | Volume cannot clone | `error`, exit 2, `reason` = `unsupported_volume` |
 | Worktree and golden on different volumes | `error`, exit 2, `reason` = `different_volume` |
 
+### A `Library/` copied in by hand
+
+uwt never clones `Bee` or `BurstCache`, but a `Library/` copied from another
+checkout brings them, and so does moving a project after it has built a
+player. Unity does not notice: Bee records the project path in each player
+DAG's input file and Burst records it in its cache manifest, and a build at the
+new path rewrites neither. `doctor`, `hydrate` and `list` read those two
+records and report any that name another checkout:
+
+```
+! Library/BurstCache holds player-build state made in another checkout: /work/slot-1
+```
+
+The fix is to delete `Library/Bee`, `BurstCache`, `BuildCache` and
+`ScriptAssemblies` in that worktree with the editor closed, or to run
+`hydrate --force`. It is a warning, never a refusal, and it only sees a
+`Library/` in which a player has been built.
+
 ## Commands
 
 | command | what it does |
 |---|---|
-| `doctor [PATH]` | Proves this volume block-clones by doing one and reading the refcount back. Checks the golden and cache root are on the project's volume, which open-file check the interlock will use, whether an editor is live, and the golden's state. Warns on Windows when long paths are off. |
+| `doctor [PATH]` | Proves this volume block-clones by doing one and reading the refcount back. Checks the golden and cache root are on the project's volume, which open-file check the interlock will use, whether an editor is live, and the golden's state. Warns on Windows when long paths are off, and when the `Library/` holds build state made in another checkout. |
 | `seed [PATH] [--force]` | Snapshots the working tree and `Library/` (minus the deny list) plus the git index. Refuses while an editor or Data Store has the project open. Cheap; re-run after editor upgrades. |
 | `new BRANCH [--path DIR] [--base REF] [--inherit-untracked] [--init-submodules] [--verify] [--json]` | `git worktree add --no-checkout`, clone the snapshot, hand git the snapshot's index, `reset --hard` to the branch, verify zero tracked differences, clean inherited untracked files, hydrate `Library/`. Refuses before registering anything if the volume cannot clone, or if it folds case and the branch has paths that collide by case. Rolls back on failure. |
-| `hydrate [PATH] [--force] [--json]` | Gives an existing worktree a `Library/` cloned from the golden. One that already has a `Library/` is left alone (exit 0); `--force` replaces it, and keeps the old one until the new one is in place. |
-| `list [PATH] [--json]` | Every worktree of the repo, including ones uwt did not create, with its branch, lock state, and whether its `Library/` came from uwt (`uwt`), from an editor (`other`), or is absent (`none`). |
+| `hydrate [PATH] [--force] [--json]` | Gives an existing worktree a `Library/` cloned from the golden. One that already has a `Library/` is left alone (exit 0), with a warning if it holds build state made in another checkout; `--force` replaces it, and keeps the old one until the new one is in place. |
+| `list [PATH] [--json]` | Every worktree of the repo, including ones uwt did not create, with its branch, lock state, and whether its `Library/` came from uwt (`uwt`), from an editor (`other`), or is absent (`none`), and a `foreign-build-state` tag where it applies. |
 | `measure [PATH...] [--by N] [--json]` | Private disk of each worktree and the golden against all the others, by physical-block overlap, with the largest private groups. Read-only. See "Measuring it yourself". |
 | `remove PATH [--force] [--delete-branch] [--json]` | `git worktree remove` behind the editor interlock. A dirty worktree needs `--force`; a locked one needs `git worktree unlock` first. The branch is kept, or with `--delete-branch` deleted as `git branch -d` would, only when it holds no work of its own. Refuses the main worktree. |
 
@@ -151,8 +174,8 @@ stderr and stdout carries exactly one record, either
 `{"status":"error","exit":2,"reason":"no_golden","message":"..."}`. `reason`
 is there when the failure is one a script can act on: `no_golden`,
 `editor_busy`, `unsupported_volume`, `different_volume`, `other_project`.
-`hydrate`'s value has `project`, `action`, `library`, `build_target` and
-`seconds`. `new`'s value has `path`,
+`hydrate`'s value has `project`, `action`, `library`, `build_target`,
+`foreign_build_state` and `seconds`. `new`'s value has `path`,
 `project`, `uwt` (this script's absolute path), `branch`, `head`, `seconds`,
 `verified` and `submodules_uninitialized`; `remove`'s has `path`, `branch` and
 `branch_deleted`.
@@ -179,6 +202,35 @@ tool exists to avoid. A silent byte copy is also the single most likely way a
 do-it-yourself version of this goes wrong: robocopy on NTFS or on a pre-24H2
 build, `cp` without `--reflink`, or a cross-volume target all copy 24 GiB and
 say nothing.
+
+### Unity versions
+
+Every version below has opened a hydrated worktree without a reimport. Private disk is per worktree, after its first open.
+
+| Unity | build | platform | project | imports, cold → hydrated | after first open | plain checkout |
+|---|---|---|---|---|---|---|
+| 6.0 LTS | 6000.0.84f1 | Linux, btrfs | URP sample | 5,597 → 1 | 204 MiB | 3,537 MiB |
+| 6.3 LTS | 6000.3.25f1 | Linux, btrfs | URP sample | 5,809 → 1 | 183 MiB | 3,773 MiB |
+| 6.3 LTS | 6000.3.29f1 | Windows, ReFS | 3D (URP) template | 4,439 → 0 | | |
+| 6.6 | 6000.6.4f1 | Windows, ReFS | production, four agents | ~5 | 2.50–2.64 GiB | ~31 GiB (estimated) |
+| 6.7 (beta) | 6000.7.0a4 to b10 | Windows, macOS, Linux | the four projects above | 0–6 | see the first table | |
+| 7.0 (alpha) | 7000.0.0a20 | Windows, ReFS | URP sample | 5,930 → 1 | 380 MiB | 3,476 MiB |
+
+What changes between versions is the Library, not the tool:
+
+- **Before 6.6** artifacts are per-file, in `Library/Artifacts/`, and a
+  reimport leaves the superseded ones shared: 50 texture reimports cost
+  +51 MiB on 6.0 and 6.3. From 6.6 they are packed into `DataStore`, which
+  compacts (see above).
+- **From package manager 9.36** (6000.7.0b10, 7.0) installs are recorded in
+  `Library/PackageManager`. uwt clones it; without it every first open
+  reinstalls the packages and `PackageCache` stops being shared.
+
+2022.3 and earlier probably work: the mechanism is the same, and nothing in
+the script checks the version. They have not been tested. uwt needs an Asset
+Database v2 Library (`Library/ArtifactDB`, Unity 2019.3 on); `seed` refuses
+one without it. On an untested version, run `doctor`, then `seed`, `new` and
+an editor open, and check the import count and `measure` before relying on it.
 
 ## Unity Version Control (Plastic)
 
@@ -320,14 +372,15 @@ by the first build.
 
 - **Denied**: `Bee`, `BurstCache`, `BuildCache` (build-system state keyed by
   absolute path), `ScriptAssemblies` (compiled output of *this* branch's
-  scripts), `PackageManager` (regenerated from the lock file), `Search`,
-  `TempArtifacts` (indexes derived from the artifact DB).
+  scripts), `Search`, `TempArtifacts` (indexes derived from the artifact DB).
 - **Never**: `EditorInstance.json`, `ProtocolInstance.json`, `Pipeline/`,
   `*.pid`, `*-lock`, `uds.lock`, `*.index-lock`. These identify or lock a
   running editor; they are stripped after every clone.
-- **Everything else is cloned**: `PackageCache`, `DataStore`, `ArtifactDB`,
-  `SourceAssetDB`, `ShaderCache`, the `Build*` settings, `PlayerDataCache`,
-  per-user UI state. The `Build*` files are the best value per byte: they
+- **Everything else is cloned**: `PackageCache`, `PackageManager` (its install
+  record is what stops the package manager reinstalling `PackageCache`),
+  `DataStore`, `ArtifactDB`, `SourceAssetDB`, `ShaderCache`, the `Build*`
+  settings, `PlayerDataCache`, per-user UI state. The `Build*` files are the
+  best value per byte: they
   carry the active build target, so the worktree opens on the same platform
   without a platform-switch reimport.
 
