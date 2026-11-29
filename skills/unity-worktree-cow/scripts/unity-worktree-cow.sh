@@ -41,7 +41,10 @@ esac
 # output of THIS branch's scripts, and indexes derived from the artifact DB.
 # They are also all cheap to rebuild, so denying them costs almost nothing.
 # (Bee was measured directly: grafting it ships the donor's compiled output.)
-LIBRARY_DENY="Bee BurstCache BuildCache ScriptAssemblies PackageManager Search TempArtifacts"
+# PackageManager is not on it: without its install.db, UPM 9.36+ (6000.7,
+# 7000.0) reinstalls every package and PackageCache stops being shared. The
+# absolute paths it holds are checked by the editor and re-resolved on open.
+LIBRARY_DENY="Bee BurstCache BuildCache ScriptAssemblies Search TempArtifacts"
 
 # Files that identify or lock a running editor. Copying them cross-wires two
 # editors or trips LMDB's reader table. Stripped after every Library clone.
@@ -315,6 +318,57 @@ build_target() { # build_target <Library>
 # A path in git's form for --json: E:/x on Windows.
 jpath() { if [ "$OS" = windows ]; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 
+# Where a Library's player-build state was made. Bee records the project path
+# in each player DAG's input file, and Burst records its command line in its
+# cache manifest; a later build at another path rewrites neither. A path that
+# is not this project means Library/ was copied in from another checkout, or
+# the project moved after it built: the state the deny list keeps out of every
+# worktree uwt makes, arrived some other way. Measured on 6000.3 with Burst
+# 1.8: a player built on such a BurstCache ran the other checkout's Burst code.
+has_build_state() { # has_build_state <project>; exit 0 iff a player was built in its Library
+  local f
+  for f in "$1"/Library/Bee/Player*-inputdata.json "$1"/Library/BurstCache/*/BurstCacheManifest.cm; do
+    [ -f "$f" ] && return 0
+  done
+  return 1
+}
+foreign_build_state() { # foreign_build_state <project> -> "<Library entry> <path>" per foreign origin
+  local proj="$1" lib="$1/Library" entry path
+  has_build_state "$proj" || return 0
+  { LC_ALL=C grep -ahoE '"EditorToLinkerData":"[^"]+"' "$lib"/Bee/Player*-inputdata.json 2>/dev/null
+    LC_ALL=C grep -ahoE -- '--temp-folder=[^[:cntrl:]]+' "$lib"/BurstCache/*/BurstCacheManifest.cm 2>/dev/null
+  } | LC_ALL=C awk '
+    # Forward slashes, none doubled or trailing.
+    function clean(p) { gsub(/\\/, "/", p); gsub(/\/+/, "/", p); sub(/\/$/, "", p); return p }
+    /^"EditorToLinkerData":"/ {
+      e = "Bee"; p = $0; sub(/^"EditorToLinkerData":"/, "", p); sub(/"$/, "", p)
+      if (p ~ /\\u/) next               # an escaped path this cannot compare: say nothing
+      p = clean(p); sub(/\/Library\/Bee\/.*$/, "", p)
+    }
+    /^--temp-folder=/ { e = "BurstCache"; p = clean(substr($0, 15)); sub(/\/Temp\/Burst$/, "", p) }
+    { if (p == "" || seen[e " " p]++) next; print e, p }' \
+  | while IFS=' ' read -r entry path; do
+      # The same directory, however it is spelled: a symlinked /var, a Windows
+      # short name, another case. A path that no longer exists is not this one.
+      [ "$path" -ef "$proj" ] || printf '%s %s\n' "$entry" "$path"
+    done
+}
+warn_foreign_build_state() { # warn_foreign_build_state <"entry path" lines>
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && warn "Library/${line%% *} holds player-build state made in another checkout: ${line#* }"
+  done <<<"$1"
+  say "    Unity does not notice. With Burst 1.8, a player built on a copied BurstCache ran the other checkout's Burst code."
+  say "    With the editor closed, delete Library/Bee, BurstCache, BuildCache and ScriptAssemblies here; Unity rebuilds them."
+}
+foreign_json() { # foreign_json <"entry path" lines> -> JSON array
+  local line out=""
+  while IFS= read -r line; do
+    [ -n "$line" ] && out="$out${out:+,}{\"entry\":\"${line%% *}\",\"from\":$(json_str "${line#* }")}"
+  done <<<"$1"
+  printf '[%s]' "$out"
+}
+
 fs_type() {
   case "$OS" in
     windows) df -T "$1" 2>/dev/null | awk 'NR==2{print $2}' ;;   # Git Bash df knows refs/ntfs; fsutil needs admin
@@ -381,7 +435,9 @@ cow_tree() { # cow_tree <src> <dst> [--globs] [exclude-name...]
   fi
   mkdir -p "$dst" || return 1
   for e in "$src"/* "$src"/.[!.]*; do
-    [ -e "$e" ] || continue
+    # Skips a glob that matched nothing. -e follows links, so a dangling
+    # symlink needs -L to count as the entry it is.
+    [ -e "$e" ] || [ -L "$e" ] || continue
     local n; n="$(basename "$e")"; skip=0
     for x in "$@"; do [ "$n" = "$x" ] && skip=1; done
     # shellcheck disable=SC2254
@@ -551,6 +607,12 @@ cmd_doctor() {
     say "  unity=$(golden_field "$gd" unity_version)  commit=$(golden_field "$gd" commit | cut -c1-10)  created=$(golden_field "$gd" created)  files=$(golden_field "$gd" files)  build_target=$(build_target "$gd/Library")"
     [ "$(golden_field "$gd" unity_version)" = "$(unity_version "$proj")" ] || warn "golden was captured under a different editor version than this checkout declares; re-seed after upgrades"
   else say "  none yet - run: uwt seed   (with the editor closed)"; fi
+  say ""; head_ "build state"
+  local fb; fb="$(foreign_build_state "$proj")"
+  if [ -n "$fb" ]; then warn_foreign_build_state "$fb"
+  elif has_build_state "$proj"; then
+    good "the player-build state in Library/ was made in this checkout"
+  else say "  no player-build state in Library/"; fi
   say ""; head_ "not offered, on purpose"
   say "  a shared Library via symlink/junction - Unity 6 keeps its lock in Temp/, so two editors get no mutual exclusion"
   say "  hardlinks for the artifact DBs         - no copy-on-write; Unity mmap-writes them and would corrupt every sibling"
@@ -668,12 +730,13 @@ hydrate_library() { # hydrate_library <golden> <worktree> [<library-dir>]
 # The end of every hydrate that leaves a Library in place. <action> is
 # "hydrated" or "kept"; library says who made what is there, as `list` does.
 hydrate_done() { # hydrate_done <worktree> <action> <t0>
-  local wt="$1" from=other bt; [ -f "$wt/Library/.uwt-hydration.txt" ] && from=uwt
-  bt="$(build_target "$wt/Library")"
+  local wt="$1" from=other bt fb; [ -f "$wt/Library/.uwt-hydration.txt" ] && from=uwt
+  bt="$(build_target "$wt/Library")"; fb="$(foreign_build_state "$wt")"
   if [ "$2" = kept ]; then
     good "Library/ already exists ($([ $from = uwt ] && echo "hydrated by uwt" || echo "not from uwt")); left as it is. Pass --force to replace it from the golden."
+    [ -z "$fb" ] || warn_foreign_build_state "$fb"
   fi
-  json_ok hydrate "{\"project\":$(json_str "$(jpath "$wt")"),\"action\":\"$2\",\"library\":\"$from\",\"build_target\":$(json_str "$bt"),\"seconds\":$(( $(now) - $3 ))}"
+  json_ok hydrate "{\"project\":$(json_str "$(jpath "$wt")"),\"action\":\"$2\",\"library\":\"$from\",\"build_target\":$(json_str "$bt"),\"foreign_build_state\":$(foreign_json "$fb"),\"seconds\":$(( $(now) - $3 ))}"
   exit $EXIT_OK
 }
 
@@ -699,6 +762,10 @@ cmd_hydrate() {
   local why; why="$(cow_probe "$wt")" || REASON=unsupported_volume die "this volume cannot block-clone ($why)"
   if [ -d "$lib" ]; then
     hydrate_library "$gd" "$wt" "$new" || die "hydrate failed; the existing Library/ is untouched"
+    # The clone takes long enough for an editor to have opened the project.
+    # Off Windows the move below succeeds under it, and the editor is left
+    # running on a Library that is then deleted.
+    ( require_editor_closed "$wt" hydrate ) || { local rc=$?; rm -rf "$new"; exit $rc; }
     mv "$lib" "$old" || { rm -rf "$new"; die "could not move the existing Library/ aside; it is untouched"; }
     mv "$new" "$lib" || { mv "$old" "$lib"; rm -rf "$new"; die "could not put the new Library/ in place; the previous one is restored"; }
     rm -rf "$old" || warn "the new Library/ is in place, but $old could not be deleted; delete it by hand"
@@ -1043,8 +1110,10 @@ cmd_list() {
     if [ -f "$lib/.uwt-hydration.txt" ]; then state=uwt; gc="$(grep -m1 '^golden_commit=' "$lib/.uwt-hydration.txt" | cut -d= -f2-)"
     elif [ -d "$lib" ]; then state=other; fi
     local main=false; [ $first = 1 ] && main=true
-    rows="$rows$([ $first = 1 ] || printf ,){\"path\":$(json_str "$wt"),\"head\":$(json_str "$head"),\"branch\":$([ -n "$br" ] && json_str "$br" || printf null),\"main\":$main,\"locked\":$locked,\"prunable\":$prunable,\"library\":\"$state\",\"golden_commit\":$([ -n "$gc" ] && json_str "$gc" || printf null)}"
+    local foreign=false; [ $state = none ] || [ -z "$(foreign_build_state "$wt${pre:+/$pre}")" ] || foreign=true
+    rows="$rows$([ $first = 1 ] || printf ,){\"path\":$(json_str "$wt"),\"head\":$(json_str "$head"),\"branch\":$([ -n "$br" ] && json_str "$br" || printf null),\"main\":$main,\"locked\":$locked,\"prunable\":$prunable,\"library\":\"$state\",\"foreign_build_state\":$foreign,\"golden_commit\":$([ -n "$gc" ] && json_str "$gc" || printf null)}"
     local tags="library=$state"; [ $main = true ] && tags="$tags main"
+    [ $foreign = true ] && tags="$tags foreign-build-state"
     [ $locked = true ] && tags="$tags locked"; [ $prunable = true ] && tags="$tags prunable"
     printf '%s  %-28s %s\n' "$wt" "${br:-(detached ${head:0:10})}" "$tags"
     first=0
