@@ -118,7 +118,8 @@ an editor is using the project.
 A filesystem that block-clones, with the repo and the worktrees on the same
 volume:
 
-- **Windows**: ReFS (Dev Drive) on Windows 11 24H2 or later. NTFS cannot.
+- **Windows**: ReFS (Dev Drive) on Windows 11 24H2 or later, with ReFS dedup
+  off on that volume. NTFS cannot.
 - **macOS**: APFS.
 - **Linux**: btrfs, XFS with `reflink=1`, or ZFS ≥ 2.2. ext4 cannot.
 
