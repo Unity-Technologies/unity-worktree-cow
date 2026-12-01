@@ -424,13 +424,18 @@ cow_tree() { # cow_tree <src> <dst> [--globs] [exclude-name...]
     # /E all subdirs (empty too), /COPY:DAT + /DCOPY:T keep timestamps - the
     # warm-index trick below needs file mtimes intact. /MT:8 still block-clones
     # (verified by refcount) and is ~3x faster on a 24k-file Library. /XJ never
-    # follows junctions. MSYS_NO_PATHCONV stops Git Bash rewriting /E as a path.
+    # follows junctions. /NC /BYTES /FP log each file as size and source path,
+    # for clone_check. MSYS_NO_PATHCONV stops Git Bash rewriting /E as a path.
     # shellcheck disable=SC2086
     MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
-    robocopy "$(wpath "$src")" "$(wpath "$dst")" /E /COPY:DAT /DCOPY:T /MT:8 /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP \
+    robocopy "$(wpath "$src")" "$(wpath "$dst")" /E /COPY:DAT /DCOPY:T /MT:8 /XJ /R:0 /W:0 /NDL /NJH /NJS /NP /NC /BYTES /FP \
       ${globs:+/XF $globs} ${xd[@]+/XD "${xd[@]}"} >"$log" 2>&1
     local rc=$?
-    if [ $rc -ge 8 ]; then fail "robocopy failed (rc=$rc):"; tail -5 "$log" | sed 's/^/    /'; rm -f "$log"; return 1; fi
+    if [ $rc -ge 8 ]; then
+      fail "robocopy failed (rc=$rc):"; { grep -a ERROR "$log" || tail -5 "$log"; } | tail -5 | sed 's/^/    /'
+      rm -f "$log"; return 1
+    fi
+    clone_check "$src" "$dst" "$log" || { rm -f "$log"; return 1; }
     rm -f "$log"; return 0
   fi
   mkdir -p "$dst" || return 1
@@ -460,6 +465,65 @@ refs_shared() {
            for (j = 1; j <= length(h); j++) v = v * 16 + index("0123456789abcdef", substr(h, j, 1)) - 1
            if (v > 1) shared = 1 } }
        END { exit !shared }'
+}
+
+# robocopy clones a file when ReFS lets it and copies the bytes when ReFS does
+# not, with the same exit code either way, so a probe that passed does not
+# prove the next tree cloned. ReFS refuses a clone of a block that already has
+# 8,176 references, and its dedup can spend most of those inside one file: on
+# a deduplicated volume the seventh worktree of a project got whole-file
+# copies of its largest Library files. A copy's extents all have Ref 1 and a
+# clone's do not, so the largest files robocopy logged are checked; they are
+# most of what a clone shares. Small files are left out: a file of a few
+# clusters has read Ref 1 and 2 by turns under heavy writes (see measure.ps1),
+# and ReFS stores the smallest inline, with no extents at all.
+CLONE_CHECK_FILES=32 CLONE_CHECK_MIN=65536
+clone_check() { # clone_check <src> <dst> <robocopy log>; Windows only
+  local s; s="$(wpath "$1")"
+  local size p rel f ext copied="" n=0
+  while IFS=$'\t' read -r size p; do
+    rel="${p#"$s"\\}"; [ "$rel" != "$p" ] || continue
+    rel="${rel//\\//}"; f="$2/$rel"; [ -f "$f" ] || continue
+    ext="$(fsutil file queryExtentsAndRefCounts "$(wpath "$f")" 2>/dev/null)"
+    grep -q 'Ref:' <<<"$ext" || continue
+    refs_shared <<<"$ext" || { copied="$copied${copied:+$'\n'}$rel ($(( (size + 1023) / 1024 )) KiB)"; n=$((n + 1)); }
+  done < <(tr -d '\r' <"$3" | awk -F'\t' -v min="$CLONE_CHECK_MIN" \
+             'NF >= 2 && $(NF-1) ~ /^ *[0-9]+$/ && $(NF-1) + 0 >= min { print $(NF-1) + 0 "\t" $NF }' \
+           | sort -rn | head -n "$CLONE_CHECK_FILES")
+  [ $n = 0 ] && return 0
+  REASON=clone_copied
+  fail "ReFS copied $n of the largest files instead of cloning them:"
+  printf '%s\n' "$copied" | head -5 | sed 's/^/    /'
+  say "    Most likely their blocks reached ReFS's limit of 8,176 references, which ReFS dedup on this"
+  say "    volume uses up. Removing worktrees frees references; see SKILL.md 'Troubleshooting'."
+  return 1
+}
+
+# How many more clones of the golden's Library fit under that limit. Each
+# clone of a file adds, to each of its blocks, as many references as the file
+# has copies of that block: one, unless dedup folded repeats together. So a
+# block's count R is that number times the trees holding the file, k, and the
+# file has room for k * (8176 - R) / R more clones of its fullest block. Most
+# blocks of a file are unique, so k is its commonest count. An estimate: a
+# tree that rewrote part of the file moves both numbers.
+REFS_MAX=8176
+ref_headroom() { # ref_headroom <Library> -> "<clones left> <R> <file>" for the file that fills first
+  local lib="$1" size f
+  find "$lib" -type f -size +64k -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -n "$CLONE_CHECK_FILES" \
+  | while IFS=$'\t' read -r size f; do
+      fsutil file queryExtentsAndRefCounts "$(wpath "$f")" 2>/dev/null | tr -d '\r' \
+        | awk -v f="${f#"$lib"/}" -v max="$REFS_MAX" '
+            function hex(s,   v, j) { s = tolower(s); sub(/^0x/, "", s); v = 0
+              for (j = 1; j <= length(s); j++) v = v * 16 + index("0123456789abcdef", substr(s, j, 1)) - 1
+              return v }
+            { c = 0; r = 0
+              for (i = 1; i < NF; i++) { if ($i == "Clusters:") c = hex($(i + 1)); if ($i == "Ref:") r = hex($(i + 1)) }
+              if (r > 0) { w[r] += c; if (r > top) top = r } }
+            END { if (!top) exit
+                  for (r in w) if (w[r] > most) { most = w[r]; k = r }
+                  left = int(k * (max - top) / top); if (left < 0) left = 0
+                  printf "%d %d %s\n", left, top, f }'
+    done | sort -n | head -1
 }
 
 # Prove that a clone into <dir> shares blocks, by doing one. A capability flag
@@ -606,6 +670,16 @@ cmd_doctor() {
     say "  $gd"
     say "  unity=$(golden_field "$gd" unity_version)  commit=$(golden_field "$gd" commit | cut -c1-10)  created=$(golden_field "$gd" created)  files=$(golden_field "$gd" files)  build_target=$(build_target "$gd/Library")"
     [ "$(golden_field "$gd" unity_version)" = "$(unity_version "$proj")" ] || warn "golden was captured under a different editor version than this checkout declares; re-seed after upgrades"
+    if [ "$OS" = windows ]; then
+      local hr left refs hf; hr="$(ref_headroom "$gd/Library")"
+      if [ -n "$hr" ]; then
+        read -r left refs hf <<<"$hr"
+        if [ "$left" -ge 1000 ]; then good "ReFS references: far from the limit (at most $refs on one block of $REFS_MAX)"
+        elif [ "$left" -ge 50 ]; then good "ReFS references: room for about $left more worktrees (Library/$hf has $refs on one block, limit $REFS_MAX)"
+        elif [ "$left" -gt 0 ]; then warn "ReFS references: room for about $left more worktree(s) before Library/$hf reaches the limit ($refs of $REFS_MAX on one block); ReFS dedup does this, see SKILL.md 'Troubleshooting'"
+        else fail "ReFS references: Library/$hf is at the limit ($refs of $REFS_MAX on one block), so new and hydrate would fail with clone_copied; see SKILL.md 'Troubleshooting'"; bad=1; fi
+      fi
+    fi
   else say "  none yet - run: uwt seed   (with the editor closed)"; fi
   say ""; head_ "build state"
   local fb; fb="$(foreign_build_state "$proj")"
@@ -790,13 +864,108 @@ pl_branch_create() { # pl_branch_create <branch> <repo> <base-spec>
   esac
   cm_ branch create "br:$1@$2" "$from" -c="created by uwt" >/dev/null 2>&1
 }
-# git clean -xdf for a workspace: delete private and ignored items. Only paths
-# inside <workspace> are touched, whatever cm prints.
+# ------------------------------------------------------------------ keep list
+# .uwt-keep, committed at the root of the repo or workspace, lists untracked
+# paths that `new` keeps from the snapshot instead of cleaning: build output
+# the first open would otherwise rebuild. One path per line, relative to that
+# root, no globs; a line starting with # is a comment. The new branch's own
+# copy is read, so a branch can keep less. What is kept was built from the
+# snapshot's commit, so it can be stale for the branch.
+KEEP_FILE=.uwt-keep
+KEEP=(); KEPT=""
+keep_load() { # keep_load <contents>: the valid entries into KEEP, a warning for the rest
+  local line k
+  KEEP=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    k="${line#"${line%%[![:space:]]*}"}"; k="${k%"${k##*[![:space:]]}"}"
+    case "$k" in ''|'#'*) continue ;; esac
+    k="${k//\\//}"
+    while [ "${k#./}" != "$k" ]; do k="${k#./}"; done
+    while [ "${k%/}" != "$k" ]; do k="${k%/}"; done
+    case "$k" in
+      *[*?[]*)    warn "$KEEP_FILE: ignoring '$k': globs are not supported, list the path"; continue ;;
+      [A-Za-z]:*) warn "$KEEP_FILE: ignoring '$k': not a relative path"; continue ;;
+    esac
+    case "/$k/" in
+      //*|*/../*|*/./*|*//*|/.git/*|/.plastic/*) warn "$KEEP_FILE: ignoring '$k': not a relative path inside the worktree"; continue ;;
+    esac
+    KEEP+=("$k")
+  done <<<"$1"
+}
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+# keep_rel <rel> [fold]: exit 0 if <rel> is a kept path or inside one, 2 if a
+# kept path is inside <rel>, 1 otherwise. fold compares without case.
+keep_rel() {
+  local r="$1" k rc=1
+  [ "${2:-}" = fold ] && r="$(lower "$r")"
+  for k in ${KEEP[@]+"${KEEP[@]}"}; do
+    [ "${2:-}" = fold ] && k="$(lower "$k")"
+    case "$r/" in "$k"/*) return 0 ;; esac
+    case "$k/" in "$r"/*) rc=2 ;; esac
+  done
+  return $rc
+}
+# The KEEP entries a clean would otherwise have removed: those that exist
+# under <root> and are, contain or sit inside one of the removal paths.
+keep_matched() { # keep_matched <root> <removal paths, relative, one per line> [fold]
+  local k kf r rl="$2"
+  [ "${3:-}" = fold ] && rl="$(lower "$rl")"
+  for k in ${KEEP[@]+"${KEEP[@]}"}; do
+    [ -e "$1/$k" ] || [ -L "$1/$k" ] || continue
+    kf="$k"; [ "${3:-}" = fold ] && kf="$(lower "$k")"
+    while IFS= read -r r; do
+      [ -n "$r" ] || continue
+      case "$kf/" in "$r"/*) printf '%s\n' "$k"; break ;; esac
+      case "$r/" in "$kf"/*) printf '%s\n' "$k"; break ;; esac
+    done <<<"$rl"
+  done
+}
+keep_note() { # keep_note <branch>
+  [ -n "$KEPT" ] || return 0
+  warn "kept from the snapshot ($KEEP_FILE): $(printf '%s' "$KEPT" | tr '\n' ' ')"
+  say "    built from the snapshot's commit, which may not be $1's; delete them if they are stale"
+}
+keep_json() {
+  local k out=""
+  while IFS= read -r k; do [ -n "$k" ] && out="$out${out:+,}$(json_str "$k")"; done <<<"$KEPT"
+  printf '[%s]' "$out"
+}
+
+# Delete <rel> under <workspace>, except the kept paths inside it.
+pl_prune() { # pl_prune <workspace> <rel> [fold]
+  local c rc=0
+  keep_rel "$2" "${3:-}" || rc=$?
+  case $rc in
+    0) ;;
+    2) if [ -d "$1/$2" ] && [ ! -L "$1/$2" ]; then
+         for c in "$1/$2"/* "$1/$2"/.[!.]* "$1/$2"/..?*; do
+           [ -e "$c" ] || [ -L "$c" ] || continue
+           pl_prune "$1" "$2/${c##*/}" "${3:-}"
+         done
+       else rm -rf -- "${1:?}/$2"; fi ;;
+    *) rm -rf -- "${1:?}/$2" ;;
+  esac
+}
+# git clean -xdf for a workspace: delete private and ignored items, except
+# what a checked-in .uwt-keep lists. Only paths inside <workspace> are
+# touched, whatever cm prints.
 pl_clean() { # pl_clean <workspace>
-  local code p
-  while IFS=$'\t' read -r code p; do
-    case "$p" in "$1"/*) rm -rf -- "$p" ;; esac
-  done < <(pl_status "$1" --private --ignored --cutignored)
+  local p list rels fold=""
+  case_insensitive "$1" && fold=fold
+  list="$(pl_status "$1" --private --ignored --cutignored)"
+  rels="$(printf '%s\n' "$list" | cut -f2- | while IFS= read -r p; do case "$p" in "$1"/*) printf '%s\n' "${p#"$1"/}" ;; esac; done)"
+  KEEP=(); KEPT=""
+  # A private .uwt-keep is the snapshot's, not the branch's.
+  if [ -f "$1/$KEEP_FILE" ] && ! printf '%s\n' "$rels" | grep -qxF -- "$KEEP_FILE"; then
+    keep_load "$(cat "$1/$KEEP_FILE")"
+  fi
+  while IFS= read -r p; do
+    [ -n "$p" ] && pl_prune "$1" "$p" "$fold"
+  done <<<"$rels"
+  # What was due for deletion and is still here: what was kept.
+  [ ${#KEEP[@]} -gt 0 ] && KEPT="$(keep_matched "$1" "$rels" "$fold")"
+  return 0
 }
 # Content check for --verify: every controlled file's MD5 against the
 # server's for <spec>. cm decides "unchanged" from mtime and size alone, on
@@ -916,7 +1085,7 @@ new_plastic() {
   # The clone is directory-level, so the snapshot's private files came too,
   # and a switch renames a private file in its way to <name>.private.N.
   if [ "${OPT_INHERIT_UNTRACKED:-0}" = 1 ]; then warn "keeping private files inherited from the snapshot (--inherit-untracked)"
-  else pl_clean "$path"; fi
+  else pl_clean "$path"; keep_note "$branch"; fi
 
   hydrate_library "$gd" "$pdir" || rollback "Library clone failed"
   local secs=$(( $(now) - t0 ))
@@ -929,7 +1098,7 @@ new_plastic() {
   esac
   local jpath="$path" jproj="$pdir"   # in git's form: E:/x on Windows
   [ "$OS" = windows ] && { self="$(cygpath -m "$self")"; jpath="$(cygpath -m "$path")"; jproj="$(cygpath -m "$pdir")"; }
-  json_ok new "{\"path\":$(json_str "$jpath"),\"uwt\":$(json_str "$self"),\"project\":$(json_str "$jproj"),\"branch\":$(json_str "$branch"),\"head\":$(json_str "cs:$head"),\"seconds\":$secs,\"verified\":$([ "${OPT_VERIFY:-0}" = 1 ] && echo true || echo false),\"submodules_uninitialized\":0}"
+  json_ok new "{\"path\":$(json_str "$jpath"),\"uwt\":$(json_str "$self"),\"project\":$(json_str "$jproj"),\"branch\":$(json_str "$branch"),\"head\":$(json_str "cs:$head"),\"seconds\":$secs,\"verified\":$([ "${OPT_VERIFY:-0}" = 1 ] && echo true || echo false),\"submodules_uninitialized\":0,\"kept\":$(keep_json)}"
   exit $EXIT_OK
 }
 
@@ -1069,8 +1238,23 @@ cmd_new() {
     good "content verified against a fresh index in $(( $(now) - vt ))s"
   fi
   # The clone is directory-level, so the snapshot's untracked files came too.
+  # Those .uwt-keep lists, as committed on the branch, stay: -x drops the
+  # standard ignore rules but still applies -e.
   if [ "${OPT_INHERIT_UNTRACKED:-0}" = 1 ]; then warn "keeping untracked files inherited from the snapshot (--inherit-untracked)"
-  else git -C "$path" clean -xdfq 2>/dev/null; fi
+  else
+    KEEP=(); KEPT=""
+    keep_load "$(git -C "$path" show "HEAD:$KEEP_FILE" 2>/dev/null)"
+    local keep_ex=() k gone=""
+    for k in ${KEEP[@]+"${KEEP[@]}"}; do keep_ex+=(-e "/$k"); done
+    [ ${#keep_ex[@]} -gt 0 ] && gone="$(git -C "$path" -c core.quotepath=false clean -xdn 2>/dev/null | sed -n 's#^Would remove \(.*\)$#\1#p' | sed 's#/$##')"
+    # The patterns are anchored with a leading /, which MSYS would rewrite to
+    # C:/Program Files/Git/... and so match nothing. With rewriting off a
+    # /e/... path would not reach git either, hence cd rather than -C.
+    (cd "$path" && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git clean -xdfq ${keep_ex[@]+"${keep_ex[@]}"} 2>/dev/null)
+    # What the clean would have removed and is still here: what was kept.
+    [ -n "$gone" ] && KEPT="$(keep_matched "$path" "$gone")"
+    keep_note "$branch"
+  fi
   local subs; subs="$(git -C "$path" ls-files -s | grep -c '^160000 ')"
   if [ "$subs" != 0 ]; then
     if [ "${OPT_INIT_SUBMODULES:-0}" = 1 ]; then
@@ -1092,7 +1276,7 @@ cmd_new() {
     warn "the uwt skill is not committed, so the new worktree has no copy of it; commit $(skill_dir "$self")"
   fi
   [ "$OS" = windows ] && self="$(cygpath -m "$self")"
-  json_ok new "{\"path\":$(json_str "$reg"),\"uwt\":$(json_str "$self"),\"project\":$(json_str "$reg${pre:+/$pre}"),\"branch\":$(json_str "$branch"),\"head\":$(json_str "$(git -C "$path" rev-parse HEAD)"),\"seconds\":$secs,\"verified\":$([ "${OPT_VERIFY:-0}" = 1 ] && echo true || echo false),\"submodules_uninitialized\":$subs}"
+  json_ok new "{\"path\":$(json_str "$reg"),\"uwt\":$(json_str "$self"),\"project\":$(json_str "$reg${pre:+/$pre}"),\"branch\":$(json_str "$branch"),\"head\":$(json_str "$(git -C "$path" rev-parse HEAD)"),\"seconds\":$secs,\"verified\":$([ "${OPT_VERIFY:-0}" = 1 ] && echo true || echo false),\"submodules_uninitialized\":$subs,\"kept\":$(keep_json)}"
   exit $EXIT_OK
 }
 
@@ -1304,7 +1488,9 @@ uwt - cheap Unity git worktrees (or Plastic workspaces) via copy-on-write
   uwt seed    [PATH] [--force]            snapshot the project + Library (editor CLOSED)
   uwt new     BRANCH [--path DIR] [--base REF] [--inherit-untracked]
               [--init-submodules] [--verify] [--json]
-                                          git worktree add + clone the snapshot + hydrate
+                                          git worktree add + clone the snapshot + hydrate;
+                                          untracked files are cleaned except the paths
+                                          listed in a committed .uwt-keep
   uwt hydrate [PATH] [--force] [--json]   give an existing worktree a Library from the golden;
                                           one that has a Library is left alone (exit 0)
   uwt list    [PATH] [--json]             the repo's worktrees and where each Library came from

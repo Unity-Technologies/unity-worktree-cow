@@ -236,6 +236,37 @@ if [ $CLONES = 1 ]; then
   check "no bits carried into the worktree"                bash -c "[ -z \"\$(git -C '$ROOT/wt-sw' ls-files -v | grep '^[a-zS] ')\" ]"
   git -C "$PROJ" update-index --no-skip-worktree README.md && git -C "$PROJ" update-index --no-assume-unchanged Assets/Scenes/A.unity
   git -C "$PROJ" checkout -q -- README.md Assets/Scenes/A.unity && uwt seed "$PROJ" --force >/dev/null 2>&1
+  # .uwt-keep: a branch that commits one keeps those untracked paths from the
+  # snapshot (nested, ignored, beside a sibling that is cleaned); bad lines are
+  # warned about and skipped; a branch without one, or a .uwt-keep that is
+  # itself untracked in the snapshot, keeps nothing.
+  git -C "$PROJ" branch uwtkeep/off main && git -C "$PROJ" checkout -q -b uwtkeep/on main \
+    && printf '# kept build output\nuwtkeep-out/a\r\n  ./uwtkeep-ign/  \n../uwtkeep-escape\n/uwtkeep-abs\nuwtkeep-*\nuwtkeep-missing\n' > "$PROJ/.uwt-keep" \
+    && git -C "$PROJ" add .uwt-keep && git -C "$PROJ" commit -qm keep && git -C "$PROJ" checkout -q main \
+    && mkdir -p "$PROJ/uwtkeep-out/a" "$PROJ/uwtkeep-ign" && echo b > "$PROJ/uwtkeep-out/a/b.bin" && echo c > "$PROJ/uwtkeep-out/c.txt" \
+    && echo x > "$PROJ/uwtkeep-ign/x" && echo /uwtkeep-ign/ >> "$PROJ/.git/info/exclude" && echo s > "$PROJ/uwtkeep-scratch.txt" \
+    && printf 'uwtkeep-scratch.txt\nuwtkeep-out\n' > "$PROJ/.uwt-keep" && uwt seed "$PROJ" --force >/dev/null 2>&1 \
+    || { echo "fixture: .uwt-keep setup failed"; exit 2; }
+  WK="$ROOT/wt-uwtkeep-on"
+  out="$(uwt new uwtkeep/on --path "$WK" --json 2>"$ROOT/uwtkeep-on.err")"; rc=$?
+  check ".uwt-keep: new exits 0"                         [ $rc = 0 ]
+  check ".uwt-keep: a listed path survives with what is below it" exists "$WK/uwtkeep-out/a/b.bin"
+  check ".uwt-keep: a listed ignored directory survives"  exists "$WK/uwtkeep-ign/x"
+  check ".uwt-keep: an unlisted file beside a listed path is cleaned" absent "$WK/uwtkeep-out/c.txt"
+  check ".uwt-keep: unlisted untracked files are cleaned" absent "$WK/uwtkeep-scratch.txt" "$WK/scratch.txt"
+  check ".uwt-keep: '..', absolute and glob lines are warned about" \
+        bash -c "grep -q \"ignoring '../uwtkeep-escape'\" '$ROOT/uwtkeep-on.err' && grep -q \"ignoring '/uwtkeep-abs'\" '$ROOT/uwtkeep-on.err' && grep -q \"ignoring 'uwtkeep-\\*': globs\" '$ROOT/uwtkeep-on.err'"
+  check ".uwt-keep: new names what it kept and that it may be stale" \
+        bash -c "grep -q 'kept from the snapshot (.uwt-keep): uwtkeep-out/a uwtkeep-ign' '$ROOT/uwtkeep-on.err' && grep -q 'may not be uwtkeep/on' '$ROOT/uwtkeep-on.err'"
+  check ".uwt-keep: --json lists exactly the kept paths"  json_is "d['value']['kept']==['uwtkeep-out/a','uwtkeep-ign']" <<<"$out"
+  WK0="$ROOT/wt-uwtkeep-off"
+  out="$(uwt new uwtkeep/off --path "$WK0" --json 2>/dev/null)"; rc=$?
+  check ".uwt-keep: without one committed, everything untracked is cleaned, an untracked .uwt-keep included" \
+        bash -c "[ $rc = 0 ] && [ ! -e '$WK0/uwtkeep-out' ] && [ ! -e '$WK0/uwtkeep-ign' ] && [ ! -e '$WK0/uwtkeep-scratch.txt' ] && [ ! -e '$WK0/.uwt-keep' ]"
+  check ".uwt-keep: and --json reports nothing kept"     json_is "d['value']['kept']==[]" <<<"$out"
+  git -C "$PROJ" worktree remove --force "$WK" >/dev/null 2>&1; git -C "$PROJ" worktree remove --force "$WK0" >/dev/null 2>&1
+  rm -rf "$PROJ/uwtkeep-out" "$PROJ/uwtkeep-ign" "$PROJ/uwtkeep-scratch.txt" "$PROJ/.uwt-keep" "$ROOT/uwtkeep-on.err"
+  uwt seed "$PROJ" --force >/dev/null 2>&1 || { echo "fixture: re-seed after .uwt-keep failed"; exit 2; }
 else
   cd "$PROJ"
   out="$(uwt new feature/x 2>&1)"; rc=$?
@@ -264,23 +295,40 @@ if [ $CLONES = 1 ]; then
   check "hydrate --force replaces"                    bash -c "echo junk > '$ROOT/plain/Library/JUNK'; bash '$UWT' hydrate '$ROOT/plain' --force >/dev/null 2>&1 && [ ! -e '$ROOT/plain/Library/JUNK' ]"
   # A --force that cannot finish must leave the Library it was replacing. The
   # failures are forced from PATH: a probe that finds no clone, then a clone
-  # that fails after the probe passed.
+  # that fails after the probe passed. On Windows also a clone that copies the
+  # bytes and reports success, which robocopy does when ReFS refuses to clone.
   echo mine > "$ROOT/plain/Library/MINE"; cp "$ROOT/plain/Library/ArtifactDB" "$ROOT/plain-adb"
-  SH="$ROOT/shim"; rm -rf "$SH"; mkdir -p "$SH/probe" "$SH/clone"
+  SH="$ROOT/shim"; rm -rf "$SH"; mkdir -p "$SH/probe" "$SH/clone" "$SH/copy"
+  hows="probe clone"
   if [ $WIN = 1 ]; then
     printf '#!/usr/bin/env bash\nexit 0\n' > "$SH/probe/fsutil"
     printf '#!/usr/bin/env bash\ncase "$*" in *.uwt-probe*) exec "%s" "$@" ;; esac\nexit 16\n' "$(command -v robocopy)" > "$SH/clone/robocopy"
+    printf '#!/usr/bin/env bash\ncase "$*" in *.uwt-probe*) exec "%s" "$@" ;; esac\nexec "%s" "$@" /NOCLONE\n' "$(command -v robocopy)" "$(command -v robocopy)" > "$SH/copy/robocopy"
+    hows="probe clone copy"
   else
     printf '#!/usr/bin/env bash\nexit 1\n' > "$SH/probe/cp"
     printf '#!/usr/bin/env bash\ncase "$*" in *.uwt-probe*) exec "%s" "$@" ;; esac\nexit 1\n' "$(command -v cp)" > "$SH/clone/cp"
   fi
   chmod +x "$SH"/*/*
-  for how in probe clone; do
+  for how in $hows; do
     PATH="$SH/$how:$PATH" uwt hydrate "$ROOT/plain" --force >/dev/null 2>&1; rc=$?
     check "hydrate --force with a failing $how exits 2"   [ $rc = 2 ]
     check "and leaves the existing Library byte-identical" bash -c "cmp -s '$ROOT/plain/Library/ArtifactDB' '$ROOT/plain-adb' && [ -f '$ROOT/plain/Library/MINE' ]"
     check "and leaves no staging directory"              absent "$ROOT/plain/Library.uwt-new" "$ROOT/plain/Library.uwt-old"
   done
+  if [ $WIN = 1 ]; then
+    out="$(PATH="$SH/copy:$PATH" uwt hydrate "$ROOT/plain" --force --json 2>"$ROOT/copy.err")"
+    check "a clone that copied is reason clone_copied"   json_is "d['status']=='error' and d['exit']==2 and d['reason']=='clone_copied'" <<<"$out"
+    check "and names the copied files"                   grep -q 'ArtifactDB' "$ROOT/copy.err"
+    out="$(cd "$PROJ" && PATH="$SH/copy:$PATH" bash "$UWT" new copied/x --path "$ROOT/wt-copied" --json 2>/dev/null)"; rc=$?
+    check "new whose Library clone copied exits 2 with reason clone_copied" \
+          bash -c "[ $rc = 2 ] && grep -q '\"reason\":\"clone_copied\"' <<<'$out'"
+    check "and rolls back the worktree and its branch" \
+          bash -c "[ ! -e '$ROOT/wt-copied' ] && ! git -C '$PROJ' rev-parse --verify --quiet refs/heads/copied/x >/dev/null"
+    rm -f "$ROOT/copy.err"
+  else
+    skip "a clone that copies and reports success (Windows only: the check reads robocopy's log)"
+  fi
   # An editor that opens the project while the replacement is being cloned is
   # caught before the swap. Forced the same way: the real cp, then an fd held
   # open on the existing ArtifactDB. Not on Windows, for the reason group 3 gives.
@@ -350,12 +398,66 @@ rm -rf "$FB/Library/Bee" "$FB/Library/BurstCache"
 check "a Library with no player-build state says so"      bash -c "bash '$UWT' doctor '$FB' 2>&1 | grep -q 'no player-build state'"
 check "and is not flagged"                                fb_row False
 
+# ------------------------------------------------------------------ 5c. ReFS reference limit
+# ReFS refuses to clone a block past 8,176 references and robocopy then copies
+# the file, reporting success. ReFS dedup gets there by folding repeated
+# blocks inside a file; the fixture does the same with block clones inside
+# one file: 2,000 unique clusters, then 2,000 that all map one block. Source
+# and golden put that block at 4,000 references, so two worktrees fit and the
+# third would take it past the limit.
+group "5c. ReFS reference limit"
+if [ $WIN = 1 ] && [ $CLONES = 1 ] && [ -n "$PY" ]; then
+  RP="$ROOT/refs-proj"; rm -rf "$RP" "$ROOT"/refs-wt-*
+  mkdir -p "$RP/ProjectSettings" "$RP/Assets" "$RP/Library/DataStore" && cd "$RP" && git init -q -b refs-main \
+    && git config user.email t@t && git config user.name t && git config core.autocrlf false \
+    && printf 'm_EditorVersion: 6000.7.0b1\n' > ProjectSettings/ProjectVersion.txt && echo a > Assets/a.txt \
+    && printf '/Library/\n' > .gitignore && git add -A && git commit -qm init \
+    && head -c 300000 /dev/urandom > Library/ArtifactDB && head -c 100000 /dev/urandom > Library/DataStore/uds.db \
+    && "$PY" -c 'import ctypes, os, sys
+from ctypes import wintypes as W
+path, uniq, dup, CL = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), 4096
+with open(path, "wb") as f:
+    f.write(os.urandom((uniq + 1) * CL)); f.truncate((uniq + dup) * CL)
+k32 = ctypes.WinDLL("kernel32", use_last_error=True); k32.CreateFileW.restype = W.HANDLE
+class D(ctypes.Structure):
+    _fields_ = [("h", W.HANDLE), ("src", ctypes.c_longlong), ("dst", ctypes.c_longlong), ("n", ctypes.c_longlong)]
+h = k32.CreateFileW(path, 0xC0000000, 7, None, 3, 0, None)
+have = 1
+while have < dup:
+    c = min(have, dup - have); d = D(h, uniq * CL, (uniq + have) * CL, c * CL); got = W.DWORD()
+    if not k32.DeviceIoControl(h, 0x00098344, ctypes.byref(d), ctypes.sizeof(d), None, 0, ctypes.byref(got), None):
+        sys.exit("FSCTL_DUPLICATE_EXTENTS_TO_FILE failed: %d" % ctypes.get_last_error())
+    have += c
+k32.CloseHandle(h)' "$(cygpath -w "$RP/Library/DataStore/UDSData_0.bin")" 2000 2000 \
+    && uwt seed "$RP" >/dev/null 2>&1 \
+    || { echo "fixture: reference-limit project setup failed"; exit 2; }
+  check "the fixture block has 4,000 references after seed" \
+        bash -c "fsutil file queryExtentsAndRefCounts '$(cygpath -w "$RP/Library/DataStore/UDSData_0.bin")' | grep -qi 'Ref: 0xfa0'"
+  out="$(uwt doctor "$RP" 2>&1)"
+  check "doctor estimates room for two more worktrees"    grep -q 'room for about 2 more worktree(s) before Library/DataStore/UDSData_0.bin' <<<"$out"
+  check "two worktrees clone"                             bash -c "cd '$RP' && bash '$UWT' new rlim/a --path '$ROOT/refs-wt-a' >/dev/null 2>&1 && bash '$UWT' new rlim/b --path '$ROOT/refs-wt-b' >/dev/null 2>&1"
+  check "and share the block"                             shares_blocks "$ROOT/refs-wt-b/Library/DataStore/UDSData_0.bin"
+  uwt doctor "$RP" >"$ROOT/refs-doctor.log" 2>&1; rc=$?
+  check "doctor then fails: the file is at the limit"     bash -c "[ $rc = 2 ] && grep -q 'UDSData_0.bin is at the limit' '$ROOT/refs-doctor.log'"
+  out="$(cd "$RP" && bash "$UWT" new rlim/c --path "$ROOT/refs-wt-c" --json 2>/dev/null)"; rc=$?
+  check "the third new fails with clone_copied"           bash -c "[ $rc = 2 ] && grep -q '\"reason\":\"clone_copied\"' <<<'$out'"
+  check "and is rolled back"                              bash -c "[ ! -e '$ROOT/refs-wt-c' ] && ! git -C '$RP' rev-parse --verify --quiet refs/heads/rlim/c >/dev/null"
+  cd "$PROJ" && rm -rf "$RP" "$ROOT"/refs-wt-* "$ROOT/refs-doctor.log"
+elif [ $WIN = 0 ]; then skip "ReFS reference limit (Windows only)"
+elif [ $CLONES = 0 ]; then skip "ReFS reference limit (this volume cannot block-clone)"
+else skip "ReFS reference limit (needs python to build the fixture)"; fi
+
 # ------------------------------------------------------------------ 6. cli
 group "6. cli"
 check "unknown command exits 2"        bash -c "bash '$UWT' frob >/dev/null 2>&1; [ \$? = 2 ]"
 check "unknown option exits 2"         bash -c "bash '$UWT' doctor --bogus >/dev/null 2>&1; [ \$? = 2 ]"
 check "help exits 0"                   bash -c "bash '$UWT' help >/dev/null 2>&1"
 check "new without a branch exits 2"   bash -c "cd '$PROJ' && bash '$UWT' new >/dev/null 2>&1; [ \$? = 2 ]"
+# The mode git records is what a Linux or macOS checkout gets. Git Bash treats
+# any file with a shebang as executable, so this can only fail off Windows.
+for exe in "$UWT" "$(dirname "$UWT")/measure.py" "$HERE/run-tests.sh"; do
+  check "$(basename "$exe") is executable" [ -x "$exe" ]
+done
 
 # ------------------------------------------------------------------ 7. subdirectory project
 # A Unity project that is a subdirectory of its repo (a monorepo). The golden
@@ -580,10 +682,120 @@ else
 for i in range(256): open(os.path.join(sys.argv[1], "burst%d.bin" % i), "wb").write(os.urandom(1048576))' "$ROOT/wt-m"
     p2="$(priv)"
     check "a 256 MiB burst measured at once adds exactly 256 MiB" [ "$(( p2 - p1 ))" = 268435456 ]
+    # mval <expr over the reported tree t> [path]: one number from measure --json,
+    # which must be UTF-8 (Python's stdin would decode it as the ANSI code page).
+    mval() { bash "$UWT" measure "${2:-$ROOT/wt-m}" --json 2>/dev/null | "$PY" -c 'import json,sys; t=[t for t in json.loads(sys.stdin.buffer.read().decode("utf-8"))["value"]["trees"] if t["reported"]][0]; print(eval(sys.argv[1]))' "$1"; }
+    gsum='sum(g["private"] for g in t["groups"].values()) == t["private"]'
+    # A reflink inside one tree: two files map the same blocks, which are private
+    # once, so the groups must not count them twice.
+    mkdir -p "$ROOT/wt-m/dup"
+    if cp --reflink=always "$ROOT/wt-m/new.bin" "$ROOT/wt-m/dup/new.bin" 2>/dev/null; then
+      check "a file reflinked within a tree is private once"   [ "$(priv)" = "$p2" ]
+      check "and the groups still sum to the tree's private"    [ "$(mval "$gsum")" = True ]
+    else
+      skip "reflink within a tree (cp --reflink=always is GNU coreutils)"
+    fi
+    if [ "$FSTYPE" = btrfs ] && mkdir -p "$ROOT/wt-m/cmp" && chattr +c "$ROOT/wt-m/cmp" 2>/dev/null; then
+      # Compressed extents: FIEMAP gives the uncompressed length from the
+      # compressed start, so neighbouring ranges overlap unless measure
+      # estimates their size on disk.
+      p3="$(priv)"
+      "$PY" -c 'import os,sys
+for i in range(32): open(os.path.join(sys.argv[1], "c%d.txt" % i), "w").write(("compressible line %d\n" % i) * 50000)' "$ROOT/wt-m/cmp"
+      lc="$(du -sb --apparent-size "$ROOT/wt-m/cmp" | cut -f1)"; p4="$(priv)"
+      check "compressed files are reported as encoded extents"  [ "$(mval 't.get("encoded_extents", 0) > 0')" = True ]
+      check "and add private disk, less than their logical size" [ "$(( p4 - p3 ))" -gt 0 -a "$(( p4 - p3 ))" -lt "$lc" ]
+      check "no group is larger than its tree"                   [ "$(mval 'all(g["private"] <= t["private"] for g in t["groups"].values())')" = True ]
+      check "and the groups sum to the tree's private"           [ "$(mval "$gsum")" = True ]
+      # The same compressed extents reflinked into another tree are shared.
+      mp="$(mval 't["private"]' "$PROJ")"
+      cp -r --reflink=always "$ROOT/wt-m/cmp" "$PROJ/cmp-copy"
+      check "compressed extents reflinked into another tree stay shared" [ "$(( $(mval 't["private"]' "$PROJ") - mp ))" -le "$(( 32 * 4096 ))" ]
+      rm -rf "$PROJ/cmp-copy"
+    else
+      skip "compressed extents (needs btrfs and chattr +c)"
+    fi
+    if [ "$FSTYPE" = btrfs ]; then
+      # btrfs keeps files this small inside its metadata: they cost their size,
+      # not a block each.
+      p5="$(priv)"; i5="$(mval 't["inline_files"]')"; mkdir -p "$ROOT/wt-m/inl"
+      "$PY" -c 'import os,sys
+for i in range(200): open(os.path.join(sys.argv[1], "i%d.txt" % i), "wb").write(b"x" * 100)' "$ROOT/wt-m/inl"
+      check "200 inline files of 100 bytes add 200 inline files" [ "$(( $(mval 't["inline_files"]') - i5 ))" = 200 ]
+      check "and exactly 20,000 bytes private"                    [ "$(( $(priv) - p5 ))" = 20000 ]
+    else
+      skip "inline files (needs btrfs)"
+    fi
+    # Windows writes stdout in the console's code page (437, 1252) unless told
+    # otherwise, which turns these into other bytes or '?'.
+    "$PY" -c 'import os,sys
+d = os.path.join(sys.argv[1], "\u00fcn\u00ef-\u65e5\u672c"); os.makedirs(d, exist_ok=True)
+open(os.path.join(d, "u.bin"), "wb").write(os.urandom(65536))' "$ROOT/wt-m"
+    check "a non-ASCII folder name comes back intact in --json" [ "$(mval '"\u00fcn\u00ef-\u65e5\u672c" in t["groups"]')" = True ]
   else
     skip "measure deltas (needs python)"
   fi
   check "measure of a path outside the repo exits 2"    bash -c "cd '$PROJ' && bash '$UWT' measure '$ROOT' >/dev/null 2>&1; [ \$? = 2 ]"
+  if [ $WIN = 1 ]; then
+    check "measure reports compressed bytes per tree"   json_is 'all(isinstance(t.get("compressed"), int) for t in d["value"]["trees"])' <<<"$out"
+  fi
+fi
+
+# measure.ps1 on its own needs no cloning: NTFS has physical clusters too, and
+# a file hardlinked into two trees shares them. So this part runs on CI's NTFS.
+if [ $WIN = 1 ]; then
+  if [ -z "$PY" ]; then
+    skip "measure.ps1 on plain trees (needs python)"
+  else
+    MS="$ROOT/measure-ps1"; rm -rf "$MS"
+    # a: 3 MiB hardlinked into b, 1 MiB of its own in a non-ASCII folder, an
+    # empty file. b: the link and 2 MiB of its own. Random data, not copies: a
+    # Dev Drive may clone a copy. Written just now, so measure must flush.
+    "$PY" -c 'import os,sys
+a, b = (os.path.join(sys.argv[1], n) for n in "ab"); u = os.path.join(a, "\u00fcn\u00ef-\u65e5\u672c")
+for d in (b, u, os.path.join(a, "big")): os.makedirs(d)
+open(os.path.join(a, "big", "shared.bin"), "wb").write(os.urandom(3 << 20))
+os.link(os.path.join(a, "big", "shared.bin"), os.path.join(b, "shared.bin"))
+open(os.path.join(u, "own.bin"), "wb").write(os.urandom(1 << 20)); open(os.path.join(a, "empty"), "wb").close()
+open(os.path.join(b, "own.bin"), "wb").write(os.urandom(2 << 20))' "$(cygpath -w "$MS")"
+    ps51="$(command -v powershell || true)"; ps7="$(command -v pwsh || true)"
+    # mps <powershell> [args]: measure.ps1 over the two trees.
+    mps() { MSYS2_ARG_CONV_EXCL='*' "$1" -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$(dirname "$UWT")/measure.ps1")" "${@:2}" "a=$(cygpath -w "$MS/a")" "b=$(cygpath -w "$MS/b")" 2>/dev/null; }
+    # msj <file> <expr over trees a and b>: from measure.ps1 -Json, read as UTF-8.
+    msj() { "$PY" -c 'import json,sys
+d = json.loads(open(sys.argv[1], "rb").read().decode("utf-8")); t = {x["name"]: x for x in d["trees"]}; a, b = t["a"], t["b"]
+sys.exit(0 if eval(sys.argv[2]) else 1)' "$(cygpath -w "$1")" "$2"; }
+    # uwt prefers pwsh; a stock Windows has only Windows PowerShell 5.1.
+    psx="${ps7:-$ps51}"
+    if [ -z "$psx" ]; then
+      skip "measure.ps1 on plain trees (no PowerShell on PATH)"
+    else
+      mps "$psx" -Json > "$MS/m.json"
+      check "measure.ps1: a file hardlinked into both trees is shared"   msj "$MS/m.json" 'a["shared"] == b["shared"] == 3 << 20'
+      check "and each tree's own data is private"                      msj "$MS/m.json" 'a["private"] == 1 << 20 and b["private"] == 2 << 20'
+      check "a non-ASCII folder name comes back intact, in UTF-8"      msj "$MS/m.json" 'a["groups"]["\u00fcn\u00ef-\u65e5\u672c"]["private"] == 1 << 20'
+      # A tree nested in another (the golden under .git), both given by 8.3
+      # short names: .NET expands those, so roots taken as given would not
+      # match their own files and the nested tree would be counted twice.
+      mkdir -p "$MS/n/main/.git/g"
+      head -c 1048576 /dev/urandom > "$MS/n/main/own.bin"; head -c 2097152 /dev/urandom > "$MS/n/main/.git/g/lib.bin"
+      MSYS2_ARG_CONV_EXCL='*' "$psx" -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$(dirname "$UWT")/measure.ps1")" -Json \
+        "a=$(cygpath -d "$MS/n/main")" "b=$(cygpath -d "$MS/n/main/.git/g")" > "$MS/n.json" 2>/dev/null
+      check "a nested tree given by short names is not counted twice" msj "$MS/n.json" 'a["logical"] == 1 << 20 and b["private"] == 2 << 20 and list(a["groups"]) == ["."]'
+    fi
+    if [ -z "$ps51" ] || [ -z "$ps7" ]; then
+      skip "measure.ps1 under 5.1 and 7 compared (needs powershell.exe and pwsh)"
+    else
+      # A difference between the two fails silently: same output or a bug.
+      mps "$ps51" -Json > "$MS/m51.json"; mps "$ps7" -Json > "$MS/m7.json"
+      check "Windows PowerShell 5.1 and 7 write the same --json"  "$PY" -c 'import json,sys
+a, b = (json.loads(open(f, "rb").read().decode("utf-8")) for f in sys.argv[1:])
+for d in (a, b): d["seconds"] = 0
+sys.exit(a != b)' "$(cygpath -w "$MS/m51.json")" "$(cygpath -w "$MS/m7.json")"
+      nosecs() { mps "$@" | sed -E 's/, [0-9.,]+ s,/,/'; }
+      check "and the same text"                                    [ "$(nosecs "$ps51")" = "$(nosecs "$ps7")" ]
+    fi
+  fi
 fi
 
 # ------------------------------------------------------------------ 12. plastic
@@ -725,6 +937,31 @@ else
   check "--verify refuses under eolconversion.conf, before creating anything" bash -c "[ $rc = 2 ] && [ ! -e '$ROOT/uwtp-v3' ]"
   check "and names the file"                            grep -q 'eolconversion.conf' <<<"$out"
   rm -f "$PM/eolconversion.conf"
+
+  # .uwt-keep checked in on the branch: listed private paths survive, even
+  # inside a private directory cm reports whole, and match without case where
+  # the volume folds it. Deleted again so the counts below hold.
+  (cd "$PM" && pcm branch create "br:/main/uwtkeep@$PR" >/dev/null 2>&1 && pcm switch br:/main/uwtkeep --noinput >/dev/null 2>&1 \
+     && printf 'uwtkeep-out/a\nuwtkeep-case\n' > .uwt-keep && pcm add .uwt-keep >/dev/null 2>&1 && pcm checkin -c keep >/dev/null 2>&1 \
+     && pcm switch br:/main --noinput >/dev/null 2>&1 && [ ! -e .uwt-keep ] \
+     && mkdir -p uwtkeep-out/a UwtKeep-Case && echo b > uwtkeep-out/a/b.bin && echo c > uwtkeep-out/c.txt && echo x > UwtKeep-Case/x) \
+    && uwt seed "$PM" --force >/dev/null 2>&1 || { echo "fixture: plastic .uwt-keep setup failed"; exit 2; }
+  : > "$ROOT/uwtCaseProbe"; [ -e "$ROOT/UWTCASEPROBE" ] && folds=1 || folds=0; rm -f "$ROOT/uwtCaseProbe"
+  PK="$ROOT/uwtp-keep"
+  out="$(uwt new /main/uwtkeep --path "$PK" --json 2>/dev/null)"; rc=$?
+  check ".uwt-keep: new exits 0"                        [ $rc = 0 ]
+  check ".uwt-keep: a listed private path survives with what is below it" exists "$PK/uwtkeep-out/a/b.bin"
+  check ".uwt-keep: an unlisted file beside it, and other private files, are cleaned" absent "$PK/uwtkeep-out/c.txt" "$PK/scratch.txt"
+  if [ $folds = 1 ]; then
+    check ".uwt-keep: matches without case on a volume that folds it" exists "$PK/UwtKeep-Case/x"
+    check ".uwt-keep: --json lists the kept paths"      json_is "d['value']['kept']==['uwtkeep-out/a','uwtkeep-case']" <<<"$out"
+  else
+    check ".uwt-keep: matches case exactly on a case-sensitive volume" absent "$PK/UwtKeep-Case"
+    check ".uwt-keep: --json lists the kept paths"      json_is "d['value']['kept']==['uwtkeep-out/a']" <<<"$out"
+  fi
+  check ".uwt-keep: cm status is clean"                 [ "$(pstat "$PK")" = 0 ]
+  pcm workspace delete "$(pwp "$PK")" >/dev/null 2>&1; rm -rf "$PK" "$PM/uwtkeep-out" "$PM/UwtKeep-Case"
+  uwt seed "$PM" --force >/dev/null 2>&1 || { echo "fixture: plastic re-seed after .uwt-keep failed"; exit 2; }
 
   # A workspace made by hand finds the golden through the repo's workspaces.
   pcm workspace create uwtp-hand "$(pwp "$ROOT/uwtp-hand")" "$PR" >/dev/null 2>&1

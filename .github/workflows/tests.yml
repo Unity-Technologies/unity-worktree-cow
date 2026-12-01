@@ -4,8 +4,8 @@ name: tests
 # GitHub-hosted runners in seconds. ubuntu (ext4) and windows (NTFS) cannot
 # block-clone, so they exercise the REFUSAL paths; macOS (APFS) can. The
 # linux-cow job runs the clone paths on Linux, on loopback btrfs, XFS and ZFS
-# volumes. Harnesses that need Unity are instruments, not gates, and are
-# deliberately not here.
+# volumes; windows-refs runs them on a ReFS VHDX. Harnesses that need Unity are
+# instruments, not gates, and are deliberately not here.
 
 on:
   pull_request:
@@ -75,3 +75,44 @@ jobs:
       - name: Run the suite
         shell: bash
         run: bash tests/run-tests.sh /mnt/cow
+
+  # robocopy block-clones on ReFS from Windows 11 24H2 / Server 2025, so 2025
+  # runs the clone paths and 2022 the refusal paths on the same filesystem.
+  # Hosted runners are elevated and users usually are not, so a clone path
+  # that only works as admin would still pass here.
+  windows-refs:
+    name: bash (${{ matrix.os }}, ReFS)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            clones: "yes"
+          - os: windows-2022
+            clones: "no"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Make a ReFS VHDX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-VHD -Path "$env:RUNNER_TEMP\cow.vhdx" -SizeBytes 8GB -Dynamic |
+            Mount-VHD -Passthru |
+            Initialize-Disk -PartitionStyle GPT -Passthru |
+            New-Partition -DriveLetter R -UseMaximumSize |
+            Format-Volume -FileSystem ReFS -NewFileSystemLabel cow -Confirm:$false -Force
+          New-Item -ItemType Directory R:\cow | Out-Null
+          [Environment]::OSVersion.Version
+          fsutil fsinfo refsinfo R:
+      - name: Run the suite
+        shell: bash
+        run: |
+          set -o pipefail
+          bash tests/run-tests.sh R:/cow 2>&1 | tee "$RUNNER_TEMP/suite.log"
+          # A suite that passes on the wrong side of cloning has not tested what this job is for.
+          clones="$(sed -n 's/^fixture:.*block-cloning: \(yes\|no\).*/\1/p' "$RUNNER_TEMP/suite.log" | head -n 1)"
+          if [ "$clones" != "${{ matrix.clones }}" ]; then
+            echo "::error::block-cloning was '$clones', expected '${{ matrix.clones }}' on ${{ matrix.os }}"
+            exit 1
+          fi

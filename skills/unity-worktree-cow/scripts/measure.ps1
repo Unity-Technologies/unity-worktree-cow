@@ -18,6 +18,11 @@
     Files with data but no extents are stored inline in ReFS metadata; each
     counts as one private cluster. Free space and du are not valid measures.
 
+    ReFS dedup and compression store compressed extents with no physical
+    location (LCN -1), so whether another tree shares them cannot be told.
+    They are reported as `compressed` and left out of allocated, private and
+    shared.
+
     Called by `uwt measure`; usable on its own.
 #>
 [CmdletBinding(PositionalBinding = $false)]
@@ -56,9 +61,12 @@ public static class UwtLcn {
         return (long)spc * bps;
     }
 
-    // Appends [lcn, lcn+len) runs to runs (pairs). Returns false if the file
-    // could not be opened. Holes (Lcn -1) are skipped.
-    static bool Extents(string path, List<long> runs) {
+    // Appends [lcn, lcn+len) runs to runs (pairs) and counts the clusters of
+    // runs with no LCN in noLcn. Returns false if the file could not be opened.
+    // No LCN is a hole in a sparse file, data still in the write cache, or a
+    // compressed extent.
+    static bool Extents(string path, List<long> runs, out long noLcn) {
+        noLcn = 0;
         // FILE_READ_ATTRIBUTES is enough, and opens files an editor holds exclusively.
         using (var h = CreateFileW(@"\\?\" + path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
             if (h.IsInvalid) return false;
@@ -76,6 +84,7 @@ public static class UwtLcn {
                     long next = BitConverter.ToInt64(buf, 16 + i * 16);
                     long lcn = BitConverter.ToInt64(buf, 24 + i * 16);
                     if (lcn >= 0) { runs.Add(lcn); runs.Add(lcn + (next - prev)); }
+                    else noLcn += next - prev;
                     prev = next;
                 }
                 if (ok || n == 0) return true;
@@ -105,7 +114,7 @@ public static class UwtLcn {
 
     public class TreeResult {
         public string Root;
-        public long Files, Logical, Inline, Unreadable, Allocated, Private, Flushed, Unmapped;
+        public long Files, Logical, Inline, Unreadable, Allocated, Private, Flushed, Unmapped, Compressed;
         public Dictionary<string, long[]> Groups = new Dictionary<string, long[]>(); // files, logical, private clusters
         internal long[] Runs;              // merged [lo, hi) pairs
     }
@@ -138,18 +147,27 @@ public static class UwtLcn {
                 int before = fileRuns.Count;
                 // Recently written data may still be cached, and a cached overwrite of a
                 // clone still maps to the shared clusters it will replace: flush first.
-                if ((DateTime.UtcNow - fsi.LastWriteTimeUtc).TotalMinutes < RecentMinutes && Flush(fsi.FullName)) t.Flushed++;
-                if (!Extents(fsi.FullName, fileRuns)) { t.Unreadable++; continue; }
+                bool recent = (DateTime.UtcNow - fsi.LastWriteTimeUtc).TotalMinutes < RecentMinutes;
+                bool settled = !recent || Flush(fsi.FullName);
+                if (recent && settled) t.Flushed++;
+                long noLcn;
+                if (!Extents(fsi.FullName, fileRuns, out noLcn)) { t.Unreadable++; continue; }
                 long need = (len + Cluster - 1) / Cluster, have = Covered(fileRuns, before);
                 bool sparse = (fsi.Attributes & FileAttributes.SparseFile) != 0;
                 // A file of one cluster or less with no extents is resident (inline);
                 // anything else short of clusters is unallocated cache: flush, ask again.
-                if (have < need && !sparse && !(have == 0 && len <= Cluster)) {
+                if (have + noLcn < need && !sparse && !(have == 0 && noLcn == 0 && len <= Cluster)) {
                     fileRuns.RemoveRange(before, fileRuns.Count - before);
-                    if (Flush(fsi.FullName)) t.Flushed++;
-                    if (!Extents(fsi.FullName, fileRuns)) { t.Unreadable++; continue; }
+                    settled = Flush(fsi.FullName);
+                    if (settled) t.Flushed++;
+                    if (!Extents(fsi.FullName, fileRuns, out noLcn)) { t.Unreadable++; continue; }
                     have = Covered(fileRuns, before);
-                    if (have < need) t.Unmapped += (need - have) * Cluster;
+                    if (have + noLcn < need) t.Unmapped += (need - have - noLcn) * Cluster;
+                }
+                // No LCN in a flushed, non-sparse file is a compressed extent. In a
+                // file that could not be flushed it may still be cache: unmapped.
+                if (noLcn > 0 && !sparse) {
+                    if (settled) t.Compressed += noLcn * Cluster; else t.Unmapped += noLcn * Cluster;
                 }
                 if (fileRuns.Count == before && len > 0 && len <= Cluster) {
                     t.Inline++; g[2]++;   // resident: one cluster, owned by nobody else
@@ -185,9 +203,14 @@ public static class UwtLcn {
         return (b - a) - covered;
     }
 
-    public static TreeResult[] Measure(string[] roots, bool[] report, int by) {
-        int n = roots.Length;
-        Cluster = ClusterBytes(roots[0]);
+    public static TreeResult[] Measure(string[] given, bool[] report, int by) {
+        int n = given.Length;
+        Cluster = ClusterBytes(given[0]);
+        // Roots spelled as .NET spells the files under them: it expands 8.3
+        // names (BRIAN~1.TAY), so a root as given may not prefix its own files,
+        // and a nested tree would not be skipped.
+        var roots = new string[n];
+        for (int k = 0; k < n; k++) roots[k] = new DirectoryInfo(given[k]).FullName;
         var skip = new HashSet<string>();
         foreach (var r in roots) skip.Add(r.TrimEnd('\\').ToLowerInvariant());
         var res = new TreeResult[n];
@@ -217,6 +240,17 @@ public static class UwtLcn {
         }
         return res;
     }
+
+    // Largest private first, ties by name. Ordinal, and here rather than in
+    // Sort-Object: 5.1 sorts unstably and by NLS, 7 stably and by ICU.
+    public static string[] SortedGroups(TreeResult t) {
+        var keys = new List<string>(t.Groups.Keys);
+        keys.Sort((a, b) => {
+            int c = t.Groups[b][2].CompareTo(t.Groups[a][2]);
+            return c != 0 ? c : string.CompareOrdinal(a, b);
+        });
+        return keys.ToArray();
+    }
 }
 '@
 
@@ -242,37 +276,50 @@ for ($k = 0; $k -lt $res.Count; $k++) {
     $row = [ordered]@{
         name = $names[$k]; path = $r.Root; reported = $report[$k]
         files = $r.Files; logical = $r.Logical; inline_files = $r.Inline; unreadable = $r.Unreadable
-        flushed = $r.Flushed; unmapped = $r.Unmapped; allocated = $r.Allocated * $cl
+        flushed = $r.Flushed; unmapped = $r.Unmapped; compressed = $r.Compressed; allocated = $r.Allocated * $cl
     }
     if ($report[$k]) {
         $row.private = $r.Private * $cl
         $row.shared = ($r.Allocated - $r.Private) * $cl
         $row.groups = [ordered]@{}
         # Every group, largest private first: JSON consumers sum them, so none are dropped.
-        foreach ($g in ($r.Groups.GetEnumerator() | Sort-Object { -$_.Value[2] })) {
-            $row.groups[$g.Key] = [ordered]@{ files = $g.Value[0]; logical = $g.Value[1]; private = $g.Value[2] * $cl }
+        foreach ($key in [UwtLcn]::SortedGroups($r)) {
+            $g = $r.Groups[$key]
+            $row.groups[$key] = [ordered]@{ files = $g[0]; logical = $g[1]; private = $g[2] * $cl }
         }
     }
     $out.trees += $row
 }
-if ($Json) { $out | ConvertTo-Json -Depth 6 -Compress; exit 0 }
+# The console's code page (437, 1252, ...) would turn non-ASCII paths into
+# other bytes or '?'. The console may be the caller's, so put it back.
+$enc0 = [Console]::OutputEncoding
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try {
+    if ($Json) { $out | ConvertTo-Json -Depth 6 -Compress; exit 0 }
 
-$MB = 1048576.0
-'{0,-12} {1,9} {2,12} {3,12} {4,12} {5,8}' -f 'tree', 'files', 'logical', 'allocated', 'private', 'shared%'
-foreach ($t in $out.trees) {
-    if (-not $t.reported) { continue }
-    $pct = if ($t.allocated) { 100.0 * $t.shared / $t.allocated } else { 0 }
-    '{0,-12} {1,9:N0} {2,8:N0} MiB {3,8:N0} MiB {4,8:N0} MiB {5,7:N1}%' -f $t.name, $t.files, ($t.logical / $MB), ($t.allocated / $MB), ($t.private / $MB), $pct
-}
-foreach ($t in $out.trees) {
-    if (-not $t.reported) { continue }
-    $top = @($t.groups.Keys | Where-Object { $t.groups[$_].private -gt 0 } | Select-Object -First 10)
-    if ($top.Count -eq 0) { continue }
-    ''; "largest private in $($t.name):"
-    foreach ($k in $top) {
-        '  {0,10:N1} MiB  {1,8:N0} files  {2}' -f ($t.groups[$k].private / $MB), $t.groups[$k].files, $k
+    $MB = 1048576.0
+    '{0,-12} {1,9} {2,12} {3,12} {4,12} {5,8}' -f 'tree', 'files', 'logical', 'allocated', 'private', 'shared%'
+    foreach ($t in $out.trees) {
+        if (-not $t.reported) { continue }
+        $pct = if ($t.allocated) { 100.0 * $t.shared / $t.allocated } else { 0 }
+        '{0,-12} {1,9:N0} {2,8:N0} MiB {3,8:N0} MiB {4,8:N0} MiB {5,7:N1}%' -f $t.name, $t.files, ($t.logical / $MB), ($t.allocated / $MB), ($t.private / $MB), $pct
     }
-}
-$um = ($out.trees | Measure-Object unmapped -Sum).Sum
-if ($um) { ''; 'unmapped {0:N1} MiB: still not allocated after a flush (a file held open without write sharing); counted neither way' -f ($um / $MB) }
-"($($res.Count) trees, $secs s, $cl-byte clusters; inline files count one cluster each)"
+    foreach ($t in $out.trees) {
+        if (-not $t.reported) { continue }
+        $top = @($t.groups.Keys | Where-Object { $t.groups[$_].private -gt 0 } | Select-Object -First 10)
+        if ($top.Count -eq 0) { continue }
+        ''; "largest private in $($t.name):"
+        foreach ($k in $top) {
+            '  {0,10:N1} MiB  {1,8:N0} files  {2}' -f ($t.groups[$k].private / $MB), $t.groups[$k].files, $k
+        }
+    }
+    # Not Measure-Object -Property: it cannot read a dictionary key (5.1 throws, 7 sums to nothing).
+    $um = ($out.trees | ForEach-Object { $_.unmapped } | Measure-Object -Sum).Sum
+    if ($um) { ''; 'unmapped {0:N1} MiB: still not allocated after a flush (a file held open without write sharing); counted neither way' -f ($um / $MB) }
+    $cz = @($out.trees | Where-Object { $_.reported -and $_.compressed })
+    if ($cz.Count) {
+        ''; 'compressed (ReFS dedup or compression): ' + (($cz | ForEach-Object { '{0} {1:N0} MiB' -f $_.name, ($_.compressed / $MB) }) -join ', ')
+        '  stored with no physical address, so not known to be shared or private; left out of allocated, private and shared%'
+    }
+    "($($res.Count) trees, $secs s, $cl-byte clusters; inline files count one cluster each)"
+} finally { [Console]::OutputEncoding = $enc0 }
