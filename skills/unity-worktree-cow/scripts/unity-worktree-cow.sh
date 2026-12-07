@@ -259,9 +259,11 @@ main_worktree() {
 }
 # The golden lives inside the main worktree's metadata dir by default (.git
 # or .plastic): same volume as the main checkout, ignored by the VCS, gone
-# when the checkout is. Override with UWT_CACHE_ROOT when worktrees live on a
-# different volume.
+# when the checkout is. The checkout seed runs in, the golden and the worktrees
+# share one volume, so to put worktrees on another volume set UWT_CACHE_ROOT
+# there and seed from a checkout there. One UWT_CACHE_ROOT per repo.
 cache_root()    { if [ -n "${UWT_CACHE_ROOT:-}" ]; then abs_path "$UWT_CACHE_ROOT"; else printf '%s/uwt' "$(common_dir "$1")"; fi; }
+XVOL_HINT="seed from a checkout on the cache root's volume, or set UWT_CACHE_ROOT to a directory on this project's volume"
 # <cache root>/golden is the snapshot itself; golden.txt and the VCS state
 # (golden.index for git, golden.wktree + golden.selector for Plastic) sit
 # beside it so the snapshot can be cloned whole. golden.txt is written last,
@@ -495,7 +497,7 @@ clone_check() { # clone_check <src> <dst> <robocopy log>; Windows only
   fail "ReFS copied $n of the largest files instead of cloning them:"
   printf '%s\n' "$copied" | head -5 | sed 's/^/    /'
   say "    Most likely their blocks reached ReFS's limit of 8,176 references, which ReFS dedup on this"
-  say "    volume uses up. Removing worktrees frees references; see SKILL.md 'Troubleshooting'."
+  say "    volume uses up. Removing worktrees frees references; see TROUBLESHOOTING.md."
   return 1
 }
 
@@ -649,7 +651,7 @@ cmd_doctor() {
   say "  project     $(fs_type "$proj")"
   say "  cache root  $(fs_type "$cr")  $cr"
   if same_volume "$proj" "$cr"; then good "same volume (clones cannot cross volumes)"
-  else fail "project and cache root are on different volumes - set UWT_CACHE_ROOT to a path on the worktrees' volume"; bad=1; fi
+  else fail "project and cache root are on different volumes: $XVOL_HINT"; bad=1; fi
   local why
   if why="$(cow_probe "$cr")"; then good "block cloning works: $why"
   else fail "block cloning does NOT work here: $why"; say "    uwt has nothing to offer on this volume; see SKILL.md 'Requirements'."; bad=1; fi
@@ -676,8 +678,8 @@ cmd_doctor() {
         read -r left refs hf <<<"$hr"
         if [ "$left" -ge 1000 ]; then good "ReFS references: far from the limit (at most $refs on one block of $REFS_MAX)"
         elif [ "$left" -ge 50 ]; then good "ReFS references: room for about $left more worktrees (Library/$hf has $refs on one block, limit $REFS_MAX)"
-        elif [ "$left" -gt 0 ]; then warn "ReFS references: room for about $left more worktree(s) before Library/$hf reaches the limit ($refs of $REFS_MAX on one block); ReFS dedup does this, see SKILL.md 'Troubleshooting'"
-        else fail "ReFS references: Library/$hf is at the limit ($refs of $REFS_MAX on one block), so new and hydrate would fail with clone_copied; see SKILL.md 'Troubleshooting'"; bad=1; fi
+        elif [ "$left" -gt 0 ]; then warn "ReFS references: room for about $left more worktree(s) before Library/$hf reaches the limit ($refs of $REFS_MAX on one block); ReFS dedup does this, see TROUBLESHOOTING.md"
+        else fail "ReFS references: Library/$hf is at the limit ($refs of $REFS_MAX on one block), so new and hydrate would fail with clone_copied; see TROUBLESHOOTING.md"; bad=1; fi
       fi
     fi
   else say "  none yet - run: uwt seed   (with the editor closed)"; fi
@@ -712,7 +714,7 @@ cmd_seed() {
     warn "golden already exists (created $(golden_field "$gd" created)); pass --force to replace it"; exit $EXIT_OK
   fi
   mkdir -p "$cr" || die "cannot create $cr"
-  same_volume "$proj" "$cr" || die "cache root $cr is on another volume than the project; set UWT_CACHE_ROOT"
+  same_volume "$proj" "$cr" || die "cache root $cr is on another volume than the project: $XVOL_HINT"
   local why; why="$(cow_probe "$cr")" || die "this volume cannot block-clone ($why); run 'uwt doctor'"
 
   if [ "$vcs" = plastic ]; then
@@ -1137,7 +1139,7 @@ cmd_new() {
   fi
 
   # Everything that can refuse does so BEFORE git registers anything.
-  same_volume "$gd" "$(dirname "$path")" || REASON=different_volume die "the golden ($gd) and the new worktree must be on one volume; set UWT_CACHE_ROOT or choose another --path"
+  same_volume "$gd" "$(dirname "$path")" || REASON=different_volume die "the golden ($gd) and the new worktree must be on one volume; choose a --path on the golden's volume, or seed a golden on this one (UWT_CACHE_ROOT in SKILL.md)"
   local why; why="$(cow_probe "$(dirname "$path")")" \
     || REASON=unsupported_volume die "this volume cannot block-clone ($why); use plain $([ "$vcs" = plastic ] && echo "'cm workspace create'" || echo "'git worktree add'")"
   [ "$vcs" = plastic ] && new_plastic
@@ -1244,15 +1246,17 @@ cmd_new() {
   else
     KEEP=(); KEPT=""
     keep_load "$(git -C "$path" show "HEAD:$KEEP_FILE" 2>/dev/null)"
-    local keep_ex=() k gone=""
+    local keep_ex=() k gone="" keep_fold=""
     for k in ${KEEP[@]+"${KEEP[@]}"}; do keep_ex+=(-e "/$k"); done
+    # Where the volume folds case so does git's -e, so report what it kept alike.
+    [ ${#keep_ex[@]} -gt 0 ] && case_insensitive "$path" && keep_fold=fold
     [ ${#keep_ex[@]} -gt 0 ] && gone="$(git -C "$path" -c core.quotepath=false clean -xdn 2>/dev/null | sed -n 's#^Would remove \(.*\)$#\1#p' | sed 's#/$##')"
     # The patterns are anchored with a leading /, which MSYS would rewrite to
     # C:/Program Files/Git/... and so match nothing. With rewriting off a
     # /e/... path would not reach git either, hence cd rather than -C.
     (cd "$path" && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git clean -xdfq ${keep_ex[@]+"${keep_ex[@]}"} 2>/dev/null)
     # What the clean would have removed and is still here: what was kept.
-    [ -n "$gone" ] && KEPT="$(keep_matched "$path" "$gone")"
+    [ -n "$gone" ] && KEPT="$(keep_matched "$path" "$gone" "$keep_fold")"
     keep_note "$branch"
   fi
   local subs; subs="$(git -C "$path" ls-files -s | grep -c '^160000 ')"
@@ -1508,7 +1512,7 @@ Golden location: <repo>/.git/uwt/golden, <main workspace>/.plastic/uwt/golden,
 --json: human output goes to stderr; stdout carries one record,
   {"status":"ok","command":...,"value":...} or {"status":"error","exit":N,"message":...},
   the latter with "reason" where there is one: no_golden, editor_busy,
-  unsupported_volume, different_volume, other_project.
+  unsupported_volume, different_volume, other_project, clone_copied.
 Exit codes: 0 ok, 2 failure, 3 refused (an editor is using the project).
 EOF
 }

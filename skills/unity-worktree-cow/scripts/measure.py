@@ -26,8 +26,7 @@ data gets its physical block; on macOS every file written in the last 30
 minutes is fsync'd first. Data still with no physical block is reported as
 `unmapped`, counted neither way.
 
-The macOS reader is the one measure-space-apfs.py used. The Linux reader is
-verified on btrfs and XFS by tests/run-tests.sh group 11.
+The Linux reader is verified on btrfs and XFS by tests/run-tests.sh group 11.
 
 Called by `uwt measure`; usable on its own.
 """
