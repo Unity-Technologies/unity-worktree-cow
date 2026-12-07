@@ -10,11 +10,11 @@ the editor is closed. Every new worktree is a block-clone of that snapshot,
 which git then reconciles to the requested branch. Each worktree owns a real,
 private `Library/`; only the disk blocks are shared, and they diverge on write.
 Unity Version Control (Plastic) workspaces work the same way, with `cm` doing
-the reconciling; see `SKILL.md`.
+the reconciling.
 
 Tested with Unity 6.0 LTS, 6.3 LTS, 6.6, 6.7 (beta) and 7.0 (alpha), on
 Windows, macOS and Linux. On every one a hydrated worktree opened without a
-reimport (0–6 assets imported, against thousands cold); `SKILL.md` has the
+reimport (0–6 assets imported, against thousands cold); `DETAILS.md` has the
 figures per version. Earlier versions probably work but are untested (see
 Requirements). The measurements below are 6.7 and 6.6, where most of the work
 was done.
@@ -29,7 +29,7 @@ Four projects on Windows 11 (ReFS) with Unity 6.7: a code-only DOTS project
 (16 GiB) and an asset-heavy one (34 GiB, 41k tracked files). Project size is a
 plain checkout plus its own imported `Library/`. The uwt line is `uwt new`, a
 first open, then 50 scripted code edits and up to 50 material edits, measured
-by physical-cluster overlap (`uwt measure`). `SKILL.md` has the table.
+by physical-cluster overlap (`uwt measure`). `DETAILS.md` has the table.
 
 The cost follows the project's file count and code, not its size:
 
@@ -57,7 +57,7 @@ four editors opening at once, most of it contention between them. Seed from a
 clean checkout: uncommitted edits in the donor reimport in every worktree.
 After the first open a worktree grows slowly, except that on Unity 6.6+ a
 texture or model reimport can turn a whole `DataStore` segment private
-(0.1–0.5 GiB); see `SKILL.md`. Before 6.6 the per-file `Library/Artifacts/`
+(0.1–0.5 GiB); see `DETAILS.md`. Before 6.6 the per-file `Library/Artifacts/`
 keeps superseded artifacts shared.
 
 ## Install
@@ -116,7 +116,7 @@ an editor is using the project.
 ## Requirements
 
 A filesystem that block-clones, with the repo and the worktrees on the same
-volume:
+volume (or see `UWT_CACHE_ROOT` in `SKILL.md`):
 
 - **Windows**: ReFS (Dev Drive) on Windows 11 24H2 or later, with ReFS dedup
   off on that volume. NTFS cannot.
@@ -141,9 +141,11 @@ Dependencies are bash, git and coreutils, plus:
 
 ## Documentation
 
-`skills/unity-worktree-cow/SKILL.md` is the full reference: commands, what
-is and is not cloned and why, the cost model, how to measure sharing, and
-troubleshooting.
+In `skills/unity-worktree-cow/`, `SKILL.md` is what the agent loads: commands,
+the JSON contract, rules and requirements. The rest is read on demand:
+`PLASTIC.md` for Plastic workspaces, `TROUBLESHOOTING.md`, and `DETAILS.md`
+for measurements per project and Unity version, what is and is not cloned and
+why, how `new` works, the cost model, and how to measure sharing.
 
 ## Tests
 

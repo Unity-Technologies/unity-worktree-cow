@@ -7,8 +7,9 @@ bash tests/run-tests.sh                  # temp dir; clone groups SKIP where the
 bash tests/run-tests.sh E:/uwt-tests     # a ReFS / APFS / btrfs / XFS path runs everything
 ```
 
-Without `ROOT` the fixtures go to the temp dir, which on Windows is `/tmp` =
-`%TEMP%` on C:, usually NTFS, even when the checkout is on a Dev Drive. The
+Without `ROOT` the fixtures go to `$TMPDIR`, or `/tmp` when it is unset, which
+on Windows is `%TEMP%` on C:, usually NTFS, even when the checkout is on a Dev
+Drive. The
 suite then prints `block-cloning: no` and doctor's reason; pass a path on the
 ReFS volume to run the clone groups.
 
@@ -22,8 +23,9 @@ Synthetic fixtures: a fake git repo shaped like a Unity project with a fake
 |---|---|
 | 1 | `doctor` resolves the project from a subdirectory and reports state |
 | 2 | `seed` snapshots the tracked tree and `Library`, applies the deny list and the never-list, leaves the source alone, honours `--force`, rejects an empty `ArtifactDB`, keeps a dangling top-level symlink (Linux and macOS) |
+| 2b | with `UWT_CACHE_ROOT` on another volume than the project, `doctor` fails and `seed` refuses, both saying to seed from a checkout on that volume, and nothing is published; `new` refuses a `--path` on another volume than the golden (`different_volume`) before creating anything; with the repo on another volume, a checkout on the cloning one seeds a golden under `UWT_CACHE_ROOT` and `new` works from it. Skipped where no writable directory is on another volume (macOS CI) |
 | 3 | the interlock refuses while a database is held open by another process (Linux and macOS) and while it is memory-mapped with the fd already closed, the way LMDB holds it (Linux; python3 builds the mapping); `doctor` names the open-file mechanism; a dead pid does not block. Windows needs a real editor, see below |
-| 4 | `new` registers, clones, reconciles to the target branch (same-commit and cross-branch), cleans inherited untracked files except the paths a committed `.uwt-keep` lists (nested and ignored paths kept, their siblings cleaned, bad lines warned about, an untracked `.uwt-keep` ignored), honours `--path`, `--base`, `--inherit-untracked`, checks out an existing branch, gives committed content for files the source hides behind `assume-unchanged`/`skip-worktree`, and refuses before registering when it cannot proceed |
+| 4 | `new` registers, clones, reconciles to the target branch (same-commit and cross-branch), cleans inherited untracked files except the paths a committed `.uwt-keep` lists (nested and ignored paths kept, their siblings cleaned, matched and reported without case on a volume that folds it, bad lines warned about, an untracked `.uwt-keep` ignored), honours `--path`, `--base`, `--inherit-untracked`, checks out an existing branch, gives committed content for files the source hides behind `assume-unchanged`/`skip-worktree`, and refuses before registering when it cannot proceed |
 | 5 | `hydrate` fills a plain worktree, refuses to overwrite without `--force`, warns on a Unity version mismatch; `--force` refuses (exit 3) when the project is opened while the replacement is being cloned (Linux and macOS); on Windows a clone that robocopy turns into a byte copy (forced with `/NOCLONE`) fails `hydrate` and `new` with `clone_copied`, keeps the existing Library and rolls the worktree back |
 | 5b | `doctor`, `hydrate` and `list` report a `Library/` whose Bee player DAG or Burst cache manifest names another checkout, and pass one that names its own under any spelling (another case, a symlink, a Windows short name) or has none |
 | 5c | Windows, needs python: a file whose block has 2,000 references from inside it (built with `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, the shape ReFS dedup leaves); after `seed`, `doctor` estimates two more worktrees, two clone and share, `doctor` then fails, and the third `new` fails with `clone_copied` and rolls back |
@@ -34,6 +36,7 @@ Synthetic fixtures: a fake git repo shaped like a Unity project with a fake
 | 10 | submodules: `new` leaves them empty rather than cloning the source's `.git` link, the worktree is clean, the source is untouched; `--init-submodules` gives the worktree its own submodule repository |
 | 11 | `measure` covers every worktree and the golden, a new 1 MiB file adds exactly 1 MiB private with no `sync`, the answer repeats, a file reflinked within a tree is private once and the groups sum to the tree; on btrfs, compressed files (`chattr +c`) are reported as encoded extents, cost less than their logical size, no group exceeds its tree, and a reflink of them into another tree stays shared; 200 inline files of 100 bytes add exactly 20,000 bytes; a non-ASCII folder name comes back intact in UTF-8 `--json`; on ZFS, which has no physical extents to read, it refuses with exit 2; on Windows every tree reports `compressed`. Without cloning, on Windows (NTFS in CI): `measure.ps1` counts a file hardlinked into two trees as shared and each tree's own data as private, returns a non-ASCII folder name intact, skips a nested tree when both are given by 8.3 short names, and writes the same JSON and text under Windows PowerShell 5.1 and 7 |
 | 12 | Plastic: `doctor`, `seed` into `.plastic/uwt` (refuses a checkout, warns on local and hidden edits); `new` with a bare name, an existing branch, `--base` label and branch, its own workspace identity, a clean status, the source's edits and private files gone, except what a checked-in `.uwt-keep` lists (inside a private directory too, and without case on a volume that folds it); refusals before anything is created (bad base, workspace name in use, `--init-submodules`); `--verify` rolls back a golden changed behind matching stat data, and refuses under `eolconversion.conf`; `hydrate` in a hand-made workspace; `list` (including a workspace that names the server differently), `measure`; `remove` refuses main, private files and checkouts, and `--force` undoes the checkout; `--delete-branch` deletes only a branch with no changesets that no other workspace is on; a partial (Gluon) workspace is refused; a project in a subdirectory, and removing a workspace whose main was deleted |
+| 13 | macOS: on a FAT disk image, where `cp -c` copies instead of cloning, `doctor` and `seed` exit 2, `doctor` says the volume is not APFS, and no golden is published |
 
 Group 12 needs `cm` and a Plastic server, `local` by default
 (`UWT_TEST_PLASTIC_SERVER` to change it), and a volume that clones; otherwise
@@ -55,12 +58,14 @@ CI also runs the suite on Linux on loopback btrfs, XFS (`reflink=1`) and ZFS
 volumes, so every group runs on each filesystem `uwt` supports there. On
 Windows it runs on a ReFS VHDX twice: on Server 2025, where robocopy
 block-clones, so every group runs; and on Server 2022, where it copies, so the
-refusal paths run on ReFS. Both jobs fail if cloning is not what they expect.
+refusal paths run on ReFS. The Linux and ReFS jobs fail if cloning is not
+what they expect.
 
-On a volume that cannot block-clone (the default ubuntu and windows runners in CI) groups
-2, 4 and 5 assert the refusal paths instead: exit 2, nothing published, nothing
-registered, no stray branch. Groups 7, 9 (through `new`) and 10 are skipped
-there.
+On a volume that cannot block-clone (the default ubuntu and windows runners in
+CI) groups 2, 4 and 5 assert the refusal paths instead: exit 2, nothing
+published, nothing registered, no stray branch. Group 8 keeps its checks that
+need no golden; 11 keeps only the Windows `measure.ps1` part; 5c, 7, 9
+(through `new`), 10 and 12 are skipped.
 
 ## Not covered here
 

@@ -146,6 +146,60 @@ else
   check "seed published nothing"                           [ ! -e "$GD.txt" ]
 fi
 
+# ------------------------------------------------------------------ 2b. another volume
+group "2b. cache root on another volume"
+# The checkout seed runs in, the golden and the worktrees share one volume.
+# UWT_CACHE_ROOT elsewhere is refused from here and works from a checkout there.
+vol() { df -P "$1" 2>/dev/null | awk 'NR==2{print $1}'; }
+XV=""
+# Git Bash's own mounts (/var/tmp, /dev/shm) report "C:/Program Files/Git" to
+# df, which reads as another volume, so Windows gets drive roots instead.
+xv_dirs=("${TMPDIR:-/tmp}" /tmp "$HOME" "${RUNNER_TEMP:-}")
+if [ "$WIN" = 1 ]; then xv_dirs+=(/c/UnitySrc /d/UnitySrc /e/UnitySrc); else xv_dirs+=(/var/tmp /dev/shm); fi
+for c in "${xv_dirs[@]}"; do
+  [ -n "$c" ] && [ -d "$c" ] && [ -w "$c" ] || continue
+  [ "$(vol "$c")" != "$(vol "$ROOT")" ] || continue
+  XV="$(mktemp -d "$c/uwt-xvol-XXXXXX" 2>/dev/null)" && break
+done
+rm -rf "$ROOT"/xv-*
+if [ -z "$XV" ]; then
+  skip "no writable directory on a volume other than $ROOT's"
+else
+  echo "  other volume: $XV"
+  out="$(UWT_CACHE_ROOT="$XV/cache" uwt doctor "$PROJ" 2>&1)"; rc=$?
+  check "doctor fails with the cache root on another volume" [ $rc = 2 ]
+  check "and says to seed from a checkout on that volume"   grep -q 'seed from a checkout on the cache root' <<<"$out"
+  out="$(UWT_CACHE_ROOT="$XV/cache" uwt seed "$PROJ" 2>&1)"; rc=$?
+  check "seed refuses it with exit 2"                       [ $rc = 2 ]
+  check "with the same advice"                              grep -q 'seed from a checkout on the cache root' <<<"$out"
+  check "and publishes no golden there"                     absent "$XV/cache/golden.txt" "$XV/cache/golden"
+  if [ $CLONES = 1 ]; then
+    out="$(cd "$PROJ" && uwt new xv/a --path "$XV/wt" --json 2>/dev/null)"; rc=$?
+    check "new refuses a --path on another volume than the golden" [ $rc = 2 ]
+    check "with reason different_volume"                    json_is 'd.get("reason") == "different_volume"' <<<"$out"
+    check "before creating the worktree or the branch" \
+          bash -c "[ ! -e '$XV/wt' ] && ! git -C '$PROJ' rev-parse --verify --quiet refs/heads/xv/a >/dev/null"
+    # The supported route: the repo on another volume, a checkout with an
+    # imported Library on the cloning one, UWT_CACHE_ROOT beside it.
+    if git clone -q "$PROJ" "$XV/main" && git -C "$XV/main" worktree add -q -b xv-seed "$ROOT/xv-seed" \
+       && cp -R "$PROJ/Library" "$ROOT/xv-seed/Library"; then
+      UWT_CACHE_ROOT="$ROOT/xv-cache" uwt seed "$ROOT/xv-seed" >/dev/null 2>&1; rc=$?
+      check "seed from a checkout on the cache root's volume exits 0" [ $rc = 0 ]
+      check "and publishes the golden under UWT_CACHE_ROOT"  exists "$ROOT/xv-cache/golden.txt" "$ROOT/xv-cache/golden/Library"
+      ( cd "$ROOT/xv-seed" && UWT_CACHE_ROOT="$ROOT/xv-cache" bash "$UWT" new xv-b --path "$ROOT/xv-wt" >/dev/null 2>&1 ); rc=$?
+      check "new from it exits 0"                            [ $rc = 0 ]
+      check "the worktree is registered with the repo on the other volume" \
+            bash -c "git -C '$XV/main' worktree list --porcelain | grep -q 'xv-wt'"
+      check "and its Library is hydrated"                    nonempty "$ROOT/xv-wt/Library/ArtifactDB" "$ROOT/xv-wt/Library/.uwt-hydration.txt"
+    else
+      fail "fixture: repo on $XV with a worktree on $ROOT"
+    fi
+  else
+    skip "new across volumes, and seeding from a checkout on the cache root's volume: this root cannot clone"
+  fi
+  rm -rf "$XV" "$ROOT"/xv-*
+fi
+
 # ------------------------------------------------------------------ 3. interlock
 group "3. editor interlock"
 if [ "$WIN" = 1 ]; then
@@ -238,12 +292,14 @@ if [ $CLONES = 1 ]; then
   git -C "$PROJ" checkout -q -- README.md Assets/Scenes/A.unity && uwt seed "$PROJ" --force >/dev/null 2>&1
   # .uwt-keep: a branch that commits one keeps those untracked paths from the
   # snapshot (nested, ignored, beside a sibling that is cleaned); bad lines are
-  # warned about and skipped; a branch without one, or a .uwt-keep that is
-  # itself untracked in the snapshot, keeps nothing.
+  # warned about and skipped; a line spelled with other case matches where the
+  # volume folds it, and is reported; a branch without one, or a .uwt-keep that
+  # is itself untracked in the snapshot, keeps nothing.
   git -C "$PROJ" branch uwtkeep/off main && git -C "$PROJ" checkout -q -b uwtkeep/on main \
-    && printf '# kept build output\nuwtkeep-out/a\r\n  ./uwtkeep-ign/  \n../uwtkeep-escape\n/uwtkeep-abs\nuwtkeep-*\nuwtkeep-missing\n' > "$PROJ/.uwt-keep" \
+    && printf '# kept build output\nuwtkeep-out/a\r\n  ./uwtkeep-ign/  \n../uwtkeep-escape\n/uwtkeep-abs\nuwtkeep-*\nuwtkeep-missing\nuwtkeep-gcase\n' > "$PROJ/.uwt-keep" \
     && git -C "$PROJ" add .uwt-keep && git -C "$PROJ" commit -qm keep && git -C "$PROJ" checkout -q main \
-    && mkdir -p "$PROJ/uwtkeep-out/a" "$PROJ/uwtkeep-ign" && echo b > "$PROJ/uwtkeep-out/a/b.bin" && echo c > "$PROJ/uwtkeep-out/c.txt" \
+    && mkdir -p "$PROJ/uwtkeep-out/a" "$PROJ/uwtkeep-ign" "$PROJ/UwtKeep-GCase" && echo b > "$PROJ/uwtkeep-out/a/b.bin" && echo c > "$PROJ/uwtkeep-out/c.txt" \
+    && echo g > "$PROJ/UwtKeep-GCase/g" \
     && echo x > "$PROJ/uwtkeep-ign/x" && echo /uwtkeep-ign/ >> "$PROJ/.git/info/exclude" && echo s > "$PROJ/uwtkeep-scratch.txt" \
     && printf 'uwtkeep-scratch.txt\nuwtkeep-out\n' > "$PROJ/.uwt-keep" && uwt seed "$PROJ" --force >/dev/null 2>&1 \
     || { echo "fixture: .uwt-keep setup failed"; exit 2; }
@@ -258,14 +314,21 @@ if [ $CLONES = 1 ]; then
         bash -c "grep -q \"ignoring '../uwtkeep-escape'\" '$ROOT/uwtkeep-on.err' && grep -q \"ignoring '/uwtkeep-abs'\" '$ROOT/uwtkeep-on.err' && grep -q \"ignoring 'uwtkeep-\\*': globs\" '$ROOT/uwtkeep-on.err'"
   check ".uwt-keep: new names what it kept and that it may be stale" \
         bash -c "grep -q 'kept from the snapshot (.uwt-keep): uwtkeep-out/a uwtkeep-ign' '$ROOT/uwtkeep-on.err' && grep -q 'may not be uwtkeep/on' '$ROOT/uwtkeep-on.err'"
-  check ".uwt-keep: --json lists exactly the kept paths"  json_is "d['value']['kept']==['uwtkeep-out/a','uwtkeep-ign']" <<<"$out"
+  : > "$ROOT/uwtGCaseProbe"; [ -e "$ROOT/UWTGCASEPROBE" ] && gfolds=1 || gfolds=0; rm -f "$ROOT/uwtGCaseProbe"
+  if [ $gfolds = 1 ]; then
+    check ".uwt-keep: matches without case on a volume that folds it" exists "$WK/UwtKeep-GCase/g"
+    check ".uwt-keep: --json lists exactly the kept paths, that one included" json_is "d['value']['kept']==['uwtkeep-out/a','uwtkeep-ign','uwtkeep-gcase']" <<<"$out"
+  else
+    check ".uwt-keep: matches case exactly on a case-sensitive volume" absent "$WK/UwtKeep-GCase"
+    check ".uwt-keep: --json lists exactly the kept paths"  json_is "d['value']['kept']==['uwtkeep-out/a','uwtkeep-ign']" <<<"$out"
+  fi
   WK0="$ROOT/wt-uwtkeep-off"
   out="$(uwt new uwtkeep/off --path "$WK0" --json 2>/dev/null)"; rc=$?
   check ".uwt-keep: without one committed, everything untracked is cleaned, an untracked .uwt-keep included" \
-        bash -c "[ $rc = 0 ] && [ ! -e '$WK0/uwtkeep-out' ] && [ ! -e '$WK0/uwtkeep-ign' ] && [ ! -e '$WK0/uwtkeep-scratch.txt' ] && [ ! -e '$WK0/.uwt-keep' ]"
+        bash -c "[ $rc = 0 ] && [ ! -e '$WK0/uwtkeep-out' ] && [ ! -e '$WK0/uwtkeep-ign' ] && [ ! -e '$WK0/UwtKeep-GCase' ] && [ ! -e '$WK0/uwtkeep-scratch.txt' ] && [ ! -e '$WK0/.uwt-keep' ]"
   check ".uwt-keep: and --json reports nothing kept"     json_is "d['value']['kept']==[]" <<<"$out"
   git -C "$PROJ" worktree remove --force "$WK" >/dev/null 2>&1; git -C "$PROJ" worktree remove --force "$WK0" >/dev/null 2>&1
-  rm -rf "$PROJ/uwtkeep-out" "$PROJ/uwtkeep-ign" "$PROJ/uwtkeep-scratch.txt" "$PROJ/.uwt-keep" "$ROOT/uwtkeep-on.err"
+  rm -rf "$PROJ/uwtkeep-out" "$PROJ/uwtkeep-ign" "$PROJ/UwtKeep-GCase" "$PROJ/uwtkeep-scratch.txt" "$PROJ/.uwt-keep" "$ROOT/uwtkeep-on.err"
   uwt seed "$PROJ" --force >/dev/null 2>&1 || { echo "fixture: re-seed after .uwt-keep failed"; exit 2; }
 else
   cd "$PROJ"
@@ -581,6 +644,7 @@ if [ $CLONES = 1 ]; then
   git -C "$PROJ" config --unset core.checkStat; uwt seed "$PROJ" --force >/dev/null 2>&1; rm -f "$ROOT/ref.stamp" "$ROOT/verify.err"
 else
   check "remove of a non-worktree directory exits 2" bash -c "mkdir -p '$ROOT/notwt' && bash '$UWT' remove '$ROOT/notwt' >/dev/null 2>&1; [ \$? = 2 ]"
+  skip "list origins, remove of a worktree, new --json, new --verify (need a volume that block-clones)"
 fi
 
 # ------------------------------------------------------------------ 9. case collisions
