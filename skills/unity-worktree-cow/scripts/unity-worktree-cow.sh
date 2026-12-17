@@ -16,7 +16,8 @@
 # cannot block-clone this tool has no value, so it refuses instead of copying.
 #
 # Dependencies: bash, git, coreutils. Windows adds robocopy + fsutil (in-box).
-# Plastic workspaces need `cm` on PATH.
+# Plastic workspaces need `cm` on PATH. `measure` needs PowerShell on Windows
+# and python3 elsewhere.
 #
 # Exit codes: 0 ok | 2 failure | 3 refused by a safety interlock
 
@@ -44,7 +45,10 @@ esac
 # PackageManager is not on it: without its install.db, UPM 9.36+ (6000.7,
 # 7000.0) reinstalls every package and PackageCache stops being shared. The
 # absolute paths it holds are checked by the editor and re-resolved on open.
-LIBRARY_DENY="Bee BurstCache BuildCache ScriptAssemblies Search TempArtifacts"
+# VP holds Multiplayer Play Mode's virtual players: nested projects whose
+# Assets and ProjectSettings link to the checkout that made them, each with a
+# Library of its own. Unity recreates them when a player is activated.
+LIBRARY_DENY="Bee BurstCache BuildCache ScriptAssemblies Search TempArtifacts VP"
 
 # Files that identify or lock a running editor. Copying them cross-wires two
 # editors or trips LMDB's reader table. Stripped after every Library clone.
@@ -56,10 +60,13 @@ strip_never() { # strip_never <library-dir>
 }
 
 # Top-level entries of the project that are never part of a snapshot: per-
-# machine state, editor scratch, IDE files, and the .csproj/.sln Unity
-# regenerates per checkout (they embed absolute paths).
+# machine state, editor scratch, IDE files, the .csproj/.sln Unity
+# regenerates per checkout (they embed absolute paths), and the port and eval
+# token a running editor's pipeline server writes at the project root (a
+# copy would point a worktree's tools at the source's editor and keep a live
+# credential in the golden).
 TREE_EXCLUDE=".git .plastic Library Temp Logs obj UserSettings Build Builds ProfilerCaptures .vs .idea .vscode"
-TREE_EXCLUDE_GLOBS="*.csproj *.sln *.user"
+TREE_EXCLUDE_GLOBS="*.csproj *.sln *.user .unity-pipeline-*"
 
 # ------------------------------------------------------------------ output
 C0=''; CR=''; CG=''; CY=''; CC=''
@@ -257,6 +264,23 @@ main_worktree() {
     *)       return 1 ;;
   esac
 }
+# Worktrees of this repo that sit inside the project <proj>, one path relative
+# to it per line. Agent tools put them there (Claude Code's default is
+# .claude/worktrees/<name>). A snapshot would hold each one, Library and all,
+# and every new worktree would keep the copy: git clean leaves nested
+# checkouts alone. Matched with -ef, since git prints its own spelling.
+nested_worktrees() { # nested_worktrees <proj>
+  local wt d rel
+  while IFS= read -r wt; do
+    [ -d "$wt" ] && ! [ "$wt" -ef "$1" ] || continue
+    d="$wt"; rel=""
+    while :; do
+      rel="${d##*/}${rel:+/$rel}"; d="$(dirname "$d")"
+      [ "$d" -ef "$1" ] && { printf '%s\n' "$rel"; break; }
+      [ "$d" = "$(dirname "$d")" ] && break
+    done
+  done < <(git -C "$1" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+}
 # The golden lives inside the main worktree's metadata dir by default (.git
 # or .plastic): same volume as the main checkout, ignored by the VCS, gone
 # when the checkout is. The checkout seed runs in, the golden and the worktrees
@@ -414,11 +438,12 @@ case_collisions() { # case_collisions <repo> <ref> | case_collisions - -> "a <->
 # Clone a directory tree. Every platform's native copy will block-clone when
 # the filesystem allows it: robocopy (Windows 24H2+ on ReFS), cp -c (APFS),
 # cp --reflink (btrfs/XFS/ZFS). Names after <dst> are top-level entries of
-# <src> to leave out; --globs also leaves out TREE_EXCLUDE_GLOBS.
-cow_tree() { # cow_tree <src> <dst> [--globs] [exclude-name...]
+# <src> to leave out, or paths below it (a/b/c); --globs also leaves out
+# TREE_EXCLUDE_GLOBS, at the top level only off Windows.
+cow_tree() { # cow_tree <src> <dst> [--globs] [exclude...]
   local src="$1" dst="$2"; shift 2
   local globs=""; [ "${1:-}" = --globs ] && { globs="$TREE_EXCLUDE_GLOBS"; shift; }
-  local e x skip
+  local e x skip deeper
   if [ "$OS" = windows ]; then
     local xd=()
     for e in "$@"; do xd+=("$(wpath "$src/$e")"); done
@@ -445,11 +470,20 @@ cow_tree() { # cow_tree <src> <dst> [--globs] [exclude-name...]
     # Skips a glob that matched nothing. -e follows links, so a dangling
     # symlink needs -L to count as the entry it is.
     [ -e "$e" ] || [ -L "$e" ] || continue
-    local n; n="$(basename "$e")"; skip=0
-    for x in "$@"; do [ "$n" = "$x" ] && skip=1; done
+    local n; n="$(basename "$e")"; skip=0; deeper=()
+    for x in "$@"; do
+      [ "$n" = "$x" ] && skip=1
+      case "$x" in "$n"/*) deeper+=("${x#"$n"/}") ;; esac
+    done
     # shellcheck disable=SC2254
     for x in $globs; do case "$n" in $x) skip=1 ;; esac; done
     [ $skip = 1 ] && continue
+    # Something below this entry is left out: walk into it rather than clone
+    # it whole and delete afterwards, which would pay for the clone.
+    if [ ${#deeper[@]} -gt 0 ] && [ -d "$e" ] && [ ! -L "$e" ]; then
+      cow_tree "$e" "$dst/$n" "${deeper[@]}" || return 1
+      touch -r "$e" "$dst/$n"; continue
+    fi
     case "$OS" in
       darwin) cp -Rpc "$e" "$dst/" ;;
       linux)  cp -a --reflink=always "$e" "$dst/" ;;
@@ -559,7 +593,7 @@ cow_probe() { # cow_probe <dir>
 }
 
 # ------------------------------------------------------------------ interlock
-# Is an editor (or the Unity 6.6+ Data Store, which can outlive it) using this
+# Is an editor (or its Unity 6.6+ Data Store, a separate process) using this
 # project? Two layers: the pid the editor wrote down, and whether the files it
 # memory-maps are still open. Only the second is unfoolable, so it is the one
 # that matters; the first just gives a better message.
@@ -588,7 +622,9 @@ editor_live() { # editor_live <project> -> prints reasons; exit 0 iff live
 #            mapping after it may have closed the fd). No lsof dependency,
 #            which was the gap: lsof and fuser are not on every Ubuntu, and
 #            without them this check used to pass silently.
-#   darwin   lsof is always present.
+#   darwin   lsof, which ships with macOS. Where it is missing the commands
+#            that need this check refuse rather than skip it, which was the
+#            Linux gap above.
 file_busy() { # file_busy <file>
   local f="$1"
   case "$OS" in
@@ -601,24 +637,26 @@ file_busy() { # file_busy <file>
              # on the first unreadable maps file of another user's process.
              cat /proc/[0-9]*/maps 2>/dev/null \
                | awk -v f="$real" 'index($0, f) && substr($0, length($0)-length(f)+1) == f { found=1; exit } END { exit !found }' ;;
-    *)       if command -v lsof >/dev/null 2>&1; then [ -n "$(lsof -t -- "$f" 2>/dev/null)" ]
-             elif command -v fuser >/dev/null 2>&1; then fuser -s -- "$f" 2>/dev/null
-             else return 1; fi ;;
+    *)       [ -n "$(lsof -t -- "$f" 2>/dev/null)" ] ;;
   esac
 }
-# How file_busy decides here, for doctor.
+# How file_busy decides here, for doctor. NONE means it cannot.
 interlock_mechanism() {
   case "$OS" in
     windows) echo "rename probe (FILE_SHARE_DELETE)" ;;
     linux)   echo "/proc fd and mmap scan" ;;
     *)       if command -v lsof >/dev/null 2>&1; then echo lsof
-             elif command -v fuser >/dev/null 2>&1; then echo fuser
-             else echo "NONE - install lsof; open-file checks are skipped"; fi ;;
+             else echo "NONE - install lsof; seed, hydrate and remove refuse without it"; fi ;;
   esac
 }
 
 require_editor_closed() { # require_editor_closed <project> <verb>
   local reasons
+  case "$(interlock_mechanism)" in NONE*)
+    fail "refusing to $2: cannot tell whether an editor has $1 open (lsof not found)"
+    REASON=interlock_unavailable json_fail $EXIT_REFUSED "refusing to $2: cannot tell whether an editor has $1 open (lsof not found)"
+    exit $EXIT_REFUSED ;;
+  esac
   if reasons="$(editor_live "$1")"; then
     fail "refusing to $2: a Unity Editor or Data Store is using $1"
     printf '%s\n' "$reasons"
@@ -735,9 +773,12 @@ cmd_seed() {
 
   local stage="$cr/golden.new" t0; t0=$(now)
   rm -rf "$stage"
+  local nested=() rel
+  if [ "$vcs" = git ]; then while IFS= read -r rel; do nested+=("$rel"); done < <(nested_worktrees "$proj"); fi
+  [ ${#nested[@]} = 0 ] || say "leaving out $(printf '%s\n' "${nested[@]}" | wc -l | tr -d ' ') worktree(s) inside the project: ${nested[*]}"
   say "snapshotting working tree..."
   # shellcheck disable=SC2086
-  cow_tree "$proj" "$stage" --globs $TREE_EXCLUDE || { rm -rf "$stage"; die "snapshot failed; nothing published"; }
+  cow_tree "$proj" "$stage" --globs $TREE_EXCLUDE ${nested[@]+"${nested[@]}"} || { rm -rf "$stage"; die "snapshot failed; nothing published"; }
   say "snapshotting Library/ (minus: $LIBRARY_DENY)..."
   # shellcheck disable=SC2086
   cow_tree "$proj/Library" "$stage/Library" $LIBRARY_DENY || { rm -rf "$stage"; die "Library snapshot failed; nothing published"; }
@@ -792,7 +833,9 @@ cmd_seed() {
 # ------------------------------------------------------------------ hydrate
 hydrate_library() { # hydrate_library <golden> <worktree> [<library-dir>]
   local gd="$1" wt="$2" lib="${3:-$2/Library}" t0; t0=$(now)
-  cow_tree "$gd/Library" "$lib" || { rm -rf "$lib"; return 1; }
+  # The deny list again: a golden seeded before an entry joined it still holds it.
+  # shellcheck disable=SC2086
+  cow_tree "$gd/Library" "$lib" $LIBRARY_DENY || { rm -rf "$lib"; return 1; }
   strip_never "$lib"
   local gv wv; gv="$(golden_field "$gd" unity_version)"; wv="$(unity_version "$wt")"
   [ "$gv" = "$wv" ] || warn "golden Library is from Unity '$gv', this worktree declares '$wv'; the editor will upgrade or reimport on first open (expect extra private disk). Re-seed under the new version to avoid it."
@@ -1100,8 +1143,126 @@ new_plastic() {
   esac
   local jpath="$path" jproj="$pdir"   # in git's form: E:/x on Windows
   [ "$OS" = windows ] && { self="$(cygpath -m "$self")"; jpath="$(cygpath -m "$path")"; jproj="$(cygpath -m "$pdir")"; }
-  json_ok new "{\"path\":$(json_str "$jpath"),\"uwt\":$(json_str "$self"),\"project\":$(json_str "$jproj"),\"branch\":$(json_str "$branch"),\"head\":$(json_str "cs:$head"),\"seconds\":$secs,\"verified\":$([ "${OPT_VERIFY:-0}" = 1 ] && echo true || echo false),\"submodules_uninitialized\":0,\"kept\":$(keep_json)}"
+  json_ok new "{\"path\":$(json_str "$jpath"),\"uwt\":$(json_str "$self"),\"project\":$(json_str "$jproj"),\"branch\":$(json_str "$branch"),\"head\":$(json_str "cs:$head"),\"seconds\":$secs,\"verified\":$([ "${OPT_VERIFY:-0}" = 1 ] && echo true || echo false),\"submodules_uninitialized\":0,\"submodules_cloned\":0,\"kept\":$(keep_json)}"
   exit $EXIT_OK
+}
+
+# ------------------------------------------------------------------ git checkout helpers
+# The donor's index carries its assume-unchanged and skip-worktree bits, and
+# reset and status both skip flagged paths, so the donor's local edits to them
+# would survive and pass a status check. Clear them so every path is reset and
+# verified; a sparse checkout re-applies its own on reset.
+clear_index_flags() { # clear_index_flags <checkout> -> how many it cleared; exit 1 on failure
+  local n bit; n="$(git -C "$1" ls-files -v | grep -c '^[a-zS] ')"
+  if [ "$n" != 0 ]; then
+    for bit in --no-assume-unchanged --no-skip-worktree; do   # one mark per invocation
+      git -C "$1" ls-files -v -z | while IFS= read -r -d '' e; do
+        case "$e" in [a-zS]\ *) printf '%s\0' "${e#? }" ;; esac
+      done | git -C "$1" update-index -z "$bit" --stdin || return 1
+    done
+  fi
+  printf '%s' "$n"
+}
+# Tracked files whose content differs from HEAD, judged against a fresh index
+# with no stat data, so every file is hashed. Exit 1 if it cannot check.
+fresh_index_diff() { # fresh_index_diff <checkout>
+  local vi; vi="$(git -C "$1" rev-parse --path-format=absolute --git-path index).uwt-verify"
+  rm -f "$vi"
+  GIT_INDEX_FILE="$vi" git -C "$1" -c submodule.recurse=false read-tree HEAD || { rm -f "$vi"; return 1; }
+  GIT_INDEX_FILE="$vi" git -C "$1" update-index -q --refresh >/dev/null
+  GIT_INDEX_FILE="$vi" git -C "$1" diff-files --name-only --ignore-submodules=all; rm -f "$vi"
+}
+
+# ------------------------------------------------------------------ submodules
+# What `git worktree add` leaves at a submodule: an empty directory. Calls
+# rollback, so only from cmd_new.
+sub_empty() { # sub_empty <checkout> <submodule path>
+  case "/$2/" in */../*|//) rollback "refusing a submodule path: $2" ;; esac
+  rm -rf "${1:?}/$2" && mkdir -p "$1/$2" || rollback "could not empty submodule $2"
+}
+sub_empty_all() { # sub_empty_all <checkout>: every submodule its index lists
+  local e
+  while IFS= read -r -d '' e; do
+    case "$e" in 160000\ *) sub_empty "$1" "${e#*$'\t'}" ;; esac
+  done < <(git -C "$1" ls-files -s -z)
+}
+# The name .gitmodules gives the submodule at a path. Its repository is
+# <git dir>/modules/<name>, and its settings are submodule.<name>.*.
+submodule_name() { # submodule_name <checkout> <submodule path>
+  local kv k
+  while IFS= read -r -d '' kv; do   # -z: "key\nvalue\0"
+    [ "${kv#*$'\n'}" = "$2" ] || continue
+    k="${kv%%$'\n'*}"; k="${k#submodule.}"; printf '%s' "${k%.path}"; return 0
+  done < <(git -C "$1" config -z -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null)
+  return 1
+}
+# --init-submodules, before git's own `submodule update`. Git keeps a linked
+# worktree's submodule repositories in that worktree's git dir, so left to
+# itself it clones each submodule again from its remote and writes all of its
+# files, none of it shared. The main checkout has the repositories and the
+# snapshot has the files, so both are cloned. For each submodule:
+#   - the main checkout's repository is cloned into this worktree's git dir
+#     with its index. The snapshot's files kept their mtimes, so, as for the
+#     worktree itself, reset rewrites only the files that differ;
+#   - the files `new` left in the directory are linked to that repository and
+#     reset to the commit the branch records. If the main checkout lacks that
+#     commit, they are reset to the one it has, and the update below fetches
+#     the rest and checks out only what changed;
+#   - its own submodules are emptied for that update, which finds their
+#     repositories inside the cloned one.
+# A submodule that does not qualify is emptied and left to git, as before: no
+# repository in the main checkout, a repository on another volume than the
+# snapshot (it could be copied, not cloned), or an update mode other than
+# checkout. A directory with no files gets the cloned repository, and git
+# checks out its files. SUB_REPOS counts the repositories cloned, SUB_CLONED
+# the submodules whose files were cloned too.
+SUB_REPOS=0 SUB_CLONED=0
+submodules_link() { # submodules_link <main> <worktree> <golden>
+  local m="$1" wt="$2" gd="$3" e sha p name mode src dst at n bad
+  # The list on fd 9: nothing run below can read it from stdin.
+  while IFS= read -r -d '' e <&9; do
+    case "$e" in 160000\ *) ;; *) continue ;; esac
+    sha="${e#160000 }"; sha="${sha%% *}"; p="${e#*$'\t'}"
+    case "/$p/" in */../*|//) rollback "refusing a submodule path: $p" ;; esac
+    name="$(submodule_name "$wt" "$p")" || { sub_empty "$wt" "$p"; continue; }
+    mode="$(git -C "$wt" config "submodule.$name.update" || git -C "$wt" config -f .gitmodules "submodule.$name.update")"
+    src="$(git -C "$m" rev-parse --path-format=absolute --git-path "modules/$name")"
+    dst="$(git -C "$wt" rev-parse --path-format=absolute --git-path "modules/$name")"
+    if [ ! -f "$src/HEAD" ] || [ -e "$dst" ] || { [ -n "$mode" ] && [ "$mode" != checkout ]; } || ! same_volume "$src" "$gd"; then
+      sub_empty "$wt" "$p"; continue
+    fi
+    mkdir -p "$(dirname "$dst")" && cow_tree "$src" "$dst" worktrees \
+      || rollback "could not clone the repository of submodule $p"
+    # A git running in the main checkout can leave locks mid-clone.
+    find "$dst" \( -name objects -o -name lfs \) -type d -prune -o -type f -name '*.lock' -exec rm -f {} + 2>/dev/null
+    git config -f "$dst/config" core.worktree "$(jpath "$wt/$p")" \
+      || rollback "could not point the repository of submodule $p at $p"
+    SUB_REPOS=$((SUB_REPOS + 1))
+    [ -n "$(ls -A "$wt/$p" 2>/dev/null)" ] || continue
+
+    printf 'gitdir: %s\n' "$dst" > "$wt/$p/.git" || rollback "could not link submodule $p"
+    at="$sha"
+    if ! git -C "$wt/$p" cat-file -e "$sha^{commit}" 2>/dev/null; then
+      at="$(git -C "$wt/$p" rev-parse -q --verify 'HEAD^{commit}')" || { sub_empty "$wt" "$p"; continue; }
+      say "submodule $p: the main checkout lacks ${sha:0:10}; git fetches it below"
+    fi
+    clear_index_flags "$wt/$p" >/dev/null || rollback "could not clear assume-unchanged/skip-worktree bits in submodule $p"
+    sub_empty_all "$wt/$p"   # its submodules, as the main checkout's index lists them
+    git -C "$wt/$p" update-ref --no-deref HEAD "$at" \
+      && git -C "$wt/$p" -c core.checkStat=minimal -c submodule.recurse=false reset --hard -q \
+      || rollback "git reset --hard failed in submodule $p"
+    sub_empty_all "$wt/$p"   # and as the commit lists them
+    [ "${OPT_INHERIT_UNTRACKED:-0}" = 1 ] || git -C "$wt/$p" clean -xdfq 2>/dev/null
+    n="$(git -C "$wt/$p" -c core.checkStat=default status --porcelain --untracked-files=no --ignore-submodules=all | wc -l | tr -d ' ')"
+    [ "$n" = 0 ] || rollback "$n tracked file(s) of submodule $p still differ from ${at:0:10} after reset"
+    # As for the worktree: only Windows needs --verify's fresh-index pass.
+    if [ "${OPT_VERIFY:-0}" = 1 ] && [ "$OS" = windows ]; then
+      bad="$(fresh_index_diff "$wt/$p")" || rollback "could not build a fresh index to verify submodule $p against"
+      [ -z "$bad" ] || { printf '%s\n' "$bad" | head -5 | sed 's/^/    /'
+                         rollback "$(printf '%s\n' "$bad" | wc -l | tr -d ' ') tracked file(s) of submodule $p differ by content though their stat data matched; re-seed"; }
+    fi
+    SUB_CLONED=$((SUB_CLONED + 1))
+  done 9< <(git -C "$wt" ls-files -s -z)
 }
 
 cmd_new() {
@@ -1179,38 +1340,34 @@ cmd_new() {
   mkdir -p "$pdir" || rollback "could not create $pdir"
   cow_tree "$gd" "$pdir" Library || rollback "clone of the snapshot failed"
   cp -p "$gd.index" "$(git -C "$path" rev-parse --path-format=absolute --git-path index)" || rollback "could not place the index"
-  # The donor's index carries its assume-unchanged and skip-worktree bits, and
-  # reset and status both skip flagged paths, so the donor's local edits to
-  # them would survive and pass the check below. Clear them so every path is
-  # reset and verified; a sparse checkout re-applies its own on reset.
-  local flagged; flagged="$(git -C "$path" ls-files -v | grep -c '^[a-zS] ')"
-  if [ "$flagged" != 0 ]; then
-    local bit   # update-index applies one mark per invocation, so one pass per bit
-    for bit in --no-assume-unchanged --no-skip-worktree; do
-      git -C "$path" ls-files -v -z | while IFS= read -r -d '' e; do
-        case "$e" in [a-zS]\ *) printf '%s\0' "${e#? }" ;; esac
-      done | git -C "$path" update-index -z "$bit" --stdin \
-        || rollback "could not clear assume-unchanged/skip-worktree bits"
-    done
-    say "cleared assume-unchanged/skip-worktree on $flagged file(s) from the snapshot's index"
-  fi
+  local flagged; flagged="$(clear_index_flags "$path")" || rollback "could not clear assume-unchanged/skip-worktree bits"
+  [ "$flagged" = 0 ] || say "cleared assume-unchanged/skip-worktree on $flagged file(s) from the snapshot's index"
   # Submodule directories came over with the snapshot, and so did their .git
   # files: a relative gitdir that is broken here, or an absolute one that is
   # the SOURCE's module repo, which would give two checkouts one submodule
-  # index. Empty them, which is what `git worktree add` leaves; --init-submodules
-  # below checks them out properly.
+  # index. Without --init-submodules, empty them, which is what `git worktree
+  # add` leaves. With it, only the link goes: git takes the directory for a
+  # submodule that is not checked out and leaves its files alone, and
+  # submodules_link below links them to a repository of this worktree's own.
   local e p
   while IFS= read -r -d '' e; do
     case "$e" in 160000\ *) p="${e#*$'\t'}"
-      case "/$p/" in */../*|//) rollback "refusing a submodule path: $p" ;; esac
-      rm -rf "${path:?}/$p" && mkdir -p "$path/$p" || rollback "could not empty submodule $p" ;;
+      if [ "${OPT_INIT_SUBMODULES:-0}" = 1 ] && [ -d "$path/$p" ] && [ ! -L "$path/$p" ]; then
+        case "/$p/" in */../*|//) rollback "refusing a submodule path: $p" ;; esac
+        rm -rf "${path:?}/$p/.git" || rollback "could not unlink submodule $p"
+      else
+        sub_empty "$path" "$p"
+      fi ;;
     esac
   done < <(git -C "$path" ls-files -s -z)
   # core.checkStat=minimal: git's default stat check includes inode and ctime,
   # and a clone always has a new inode, so without this every file looks dirty
   # and git rewrites the whole tree (measured: slower than plain checkout).
   # mtime+size is what the donor's own `git status` relied on anyway.
-  git -C "$path" -c core.checkStat=minimal reset --hard -q || rollback "git reset --hard failed"
+  # submodule.recurse=false: a user's submodule.recurse=true makes reset
+  # populate each submodule directory with a .git link to a repository this
+  # worktree does not have yet, and fail. Submodules are set up below.
+  git -C "$path" -c core.checkStat=minimal -c submodule.recurse=false reset --hard -q || rollback "git reset --hard failed"
   # checkStat pinned to default: a user's core.checkStat=minimal would stop
   # this status comparing inodes, and with it the content check described
   # below that --verify relies on outside Windows.
@@ -1230,11 +1387,8 @@ cmd_new() {
   if [ "${OPT_VERIFY:-0}" = 1 ] && [ "$OS" != windows ]; then
     good "content verified: the status above re-hashed every cloned file (new inodes), so --verify has nothing to add here"
   elif [ "${OPT_VERIFY:-0}" = 1 ]; then
-    local vt vi bad; vt=$(now); vi="$(git -C "$path" rev-parse --path-format=absolute --git-path index).uwt-verify"
-    rm -f "$vi"
-    GIT_INDEX_FILE="$vi" git -C "$path" read-tree HEAD || { rm -f "$vi"; rollback "could not build a fresh index to verify against"; }
-    GIT_INDEX_FILE="$vi" git -C "$path" update-index -q --refresh >/dev/null
-    bad="$(GIT_INDEX_FILE="$vi" git -C "$path" diff-files --name-only)"; rm -f "$vi"
+    local vt bad; vt=$(now)
+    bad="$(fresh_index_diff "$path")" || rollback "could not build a fresh index to verify against"
     [ -z "$bad" ] || { printf '%s\n' "$bad" | head -5 | sed 's/^/    /'
                        rollback "$(printf '%s\n' "$bad" | wc -l | tr -d ' ') tracked file(s) differ by content from $branch though their stat data matched; re-seed"; }
     good "content verified against a fresh index in $(( $(now) - vt ))s"
@@ -1262,8 +1416,15 @@ cmd_new() {
   local subs; subs="$(git -C "$path" ls-files -s | grep -c '^160000 ')"
   if [ "$subs" != 0 ]; then
     if [ "${OPT_INIT_SUBMODULES:-0}" = 1 ]; then
+      submodules_link "$m" "$path" "$gd"
       git -C "$path" submodule update --init --recursive -q || rollback "git submodule update --init failed"
-      good "initialised $subs submodule(s) (written by git, not cloned)"; subs=0
+      if [ "$SUB_CLONED" = "$subs" ]; then
+        good "initialised $subs submodule(s), cloned: repositories from the main checkout, files from the snapshot"
+      else
+        local viarepo=$((SUB_REPOS - SUB_CLONED))
+        good "initialised $subs submodule(s): $SUB_CLONED cloned, the rest checked out by git$([ $viarepo = 0 ] || echo ", $viarepo of them from a cloned repository")"
+      fi
+      subs=0
     else
       warn "$subs submodule(s) left uninitialised; pass --init-submodules, or run: git -C $(wpath "$path") submodule update --init --recursive"
     fi
@@ -1280,7 +1441,7 @@ cmd_new() {
     warn "the uwt skill is not committed, so the new worktree has no copy of it; commit $(skill_dir "$self")"
   fi
   [ "$OS" = windows ] && self="$(cygpath -m "$self")"
-  json_ok new "{\"path\":$(json_str "$reg"),\"uwt\":$(json_str "$self"),\"project\":$(json_str "$reg${pre:+/$pre}"),\"branch\":$(json_str "$branch"),\"head\":$(json_str "$(git -C "$path" rev-parse HEAD)"),\"seconds\":$secs,\"verified\":$([ "${OPT_VERIFY:-0}" = 1 ] && echo true || echo false),\"submodules_uninitialized\":$subs,\"kept\":$(keep_json)}"
+  json_ok new "{\"path\":$(json_str "$reg"),\"uwt\":$(json_str "$self"),\"project\":$(json_str "$reg${pre:+/$pre}"),\"branch\":$(json_str "$branch"),\"head\":$(json_str "$(git -C "$path" rev-parse HEAD)"),\"seconds\":$secs,\"verified\":$([ "${OPT_VERIFY:-0}" = 1 ] && echo true || echo false),\"submodules_uninitialized\":$subs,\"submodules_cloned\":$SUB_CLONED,\"kept\":$(keep_json)}"
   exit $EXIT_OK
 }
 
@@ -1394,10 +1555,60 @@ removed_msg() { # removed_msg <target> <branch> <deleted> <why kept>
   else good "removed $1 (branch $2 kept)"; [ -z "$4" ] || warn "kept branch $2: $4"; fi
 }
 
+# What removing worktree $1 would lose that git's own check cannot see, given
+# its main worktree $2; prints nothing when it can go. Used only when the
+# worktree's git dir holds submodule repositories (modules/): git refuses
+# those worktrees even when clean, so uwt checks here and then forces.
+#  - changes, in the worktree or any submodule (nested ones included);
+#  - commits reachable from a submodule repository's branches, HEAD or
+#    stashes but from none of its remotes, and absent from the main
+#    worktree's copy of that repository: removal deletes the repository, and
+#    those commits exist nowhere else.
+submodule_loss() {
+  local sl_wt="$1" sl_main="$2"
+  local sl_mods; sl_mods="$(git -C "$sl_wt" rev-parse --path-format=absolute --git-path modules)" || { printf 'cannot locate its submodule repositories'; return; }
+  local sl_mm; sl_mm="$(git -C "$sl_main" rev-parse --path-format=absolute --git-path modules 2>/dev/null)" || sl_mm=""
+  local sl_st; sl_st="$(git -C "$sl_wt" status --porcelain --ignore-submodules=none 2>&1)" || { printf 'git status failed: %s' "$(head -1 <<<"$sl_st")"; return; }
+  if [ -n "$sl_st" ]; then
+    printf "'%s' contains modified or untracked files (%s), use --force to delete it" "$sl_wt" "$(head -1 <<<"$sl_st" | cut -c4-)"; return
+  fi
+  local sl_head sl_gd sl_name sl_ref sl_left sl_miss sl_n sl_i
+  while IFS= read -r sl_head; do
+    sl_gd="${sl_head%/HEAD}"
+    [ -d "$sl_gd/objects" ] && [ -d "$sl_gd/refs" ] || continue
+    sl_name="${sl_gd#"$sl_mods"/}"
+    sl_n="$(git --git-dir="$sl_gd" reflog show --format=%H refs/stash 2>/dev/null | wc -l | tr -d ' ')"
+    while IFS= read -r sl_ref; do
+      [ -n "$sl_ref" ] || continue
+      git --git-dir="$sl_gd" rev-parse -q --verify "$sl_ref^{commit}" >/dev/null || continue   # e.g. an unborn HEAD
+      sl_left="$(git --git-dir="$sl_gd" rev-list "$sl_ref" --not --remotes -- 2>&1)" \
+        || { printf 'cannot read submodule %s: %s' "$sl_name" "$(head -1 <<<"$sl_left")"; return; }
+      [ -n "$sl_left" ] || continue
+      if [ -n "$sl_mm" ] && [ -d "$sl_mm/$sl_name/objects" ]; then
+        sl_miss="$(git --git-dir="$sl_mm/$sl_name" cat-file --batch-check='%(objectname)' <<<"$sl_left" 2>/dev/null)" \
+          && sl_left="$(sed -n 's/ missing$//p' <<<"$sl_miss")"
+        [ -n "$sl_left" ] || continue
+      fi
+      case "$sl_ref" in
+        refs/heads/*) sl_ref="branch ${sl_ref#refs/heads/}" ;;
+        HEAD)         sl_ref="its detached HEAD" ;;
+        *)            sl_ref="a stash" ;;
+      esac
+      printf "submodule %s has %s commit(s) on %s that are on no remote and not in the main worktree's copy, use --force to delete them" \
+        "$(printf '%s' "$sl_name" | sed 's#/modules/#/#g')" "$(wc -l <<<"$sl_left" | tr -d ' ')" "$sl_ref"
+      return
+    done < <(git --git-dir="$sl_gd" for-each-ref --format='%(refname)' refs/heads
+             echo HEAD
+             for ((sl_i = 0; sl_i < sl_n; sl_i++)); do echo "refs/stash@{$sl_i}"; done)
+  done < <(find "$sl_mods" -type f -name HEAD 2>/dev/null)
+}
+
 # git worktree remove, behind the editor interlock: deleting a Library an
 # editor has mapped fails half-way on Windows and pulls it out from under the
 # editor elsewhere. git's own rules stand: a dirty worktree needs --force, a
-# locked one needs `git worktree unlock` first, and the branch is kept.
+# locked one needs `git worktree unlock` first, and the branch is kept. A
+# worktree with submodule repositories, which git refuses even when clean, is
+# removed when submodule_loss finds nothing to lose; still never a locked one.
 # --delete-branch deletes it as `git branch -d` would: only when merged into
 # the main worktree's HEAD or its upstream, so never a branch with work.
 cmd_remove() {
@@ -1417,8 +1628,14 @@ cmd_remove() {
   local proj="$target${pre:+/$pre}"
   [ -f "$proj/ProjectSettings/ProjectVersion.txt" ] && require_editor_closed "$proj" remove
   local br; br="$(git -C "$target" branch --show-current 2>/dev/null)"
-  local ff=(); [ "${OPT_FORCE:-0}" = 1 ] && ff=(--force)
-  local out; out="$(git -C "$m" worktree remove ${ff[@]+"${ff[@]}"} "$target" 2>&1)" \
+  local ff=() out
+  if [ "${OPT_FORCE:-0}" = 1 ]; then ff=(--force)
+  elif [ -d "$(git -C "$target" rev-parse --path-format=absolute --git-path modules 2>/dev/null)" ]; then
+    out="$(submodule_loss "$target" "$m")"
+    [ -z "$out" ] || die "git worktree remove refused: $out"
+    ff=(--force)   # one --force: a locked worktree is still refused
+  fi
+  out="$(git -C "$m" worktree remove ${ff[@]+"${ff[@]}"} "$target" 2>&1)" \
     || die "git worktree remove refused: $(printf '%s' "$out" | sed 's/^fatal: //' | head -1)"
   local deleted=false keep=""
   if [ "${OPT_DELETE_BRANCH:-0}" = 1 ] && [ -n "$br" ]; then

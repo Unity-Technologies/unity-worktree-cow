@@ -122,7 +122,12 @@ by the first build.
 
 - **Denied**: `Bee`, `BurstCache`, `BuildCache` (build-system state keyed by
   absolute path), `ScriptAssemblies` (compiled output of *this* branch's
-  scripts), `Search`, `TempArtifacts` (indexes derived from the artifact DB).
+  scripts), `Search`, `TempArtifacts` (indexes derived from the artifact DB),
+  `VP` (Multiplayer Play Mode's virtual players: nested projects whose
+  `Assets` and `ProjectSettings` link to the checkout that made them, each
+  with a `Library` of its own; Unity recreates them when a player is
+  activated). A golden seeded before an entry joined the list still holds
+  it; hydrate leaves it out.
 - **Never**: `EditorInstance.json`, `ProtocolInstance.json`, `Pipeline/`,
   `*.pid`, `*-lock`, `uds.lock`, `*.index-lock`. These identify or lock a
   running editor; they are stripped after every clone.
@@ -135,8 +140,9 @@ by the first build.
   without a platform-switch reimport.
 
 From the working tree, `Temp`, `Logs`, `obj`, `UserSettings`, `Build*`,
-`ProfilerCaptures`, IDE directories, `*.user`, and `*.csproj`/`*.sln` (regenerated per
-checkout, full of absolute paths) are left out of the snapshot. A tracked
+`ProfilerCaptures`, IDE directories, `*.user`, `*.csproj`/`*.sln` (regenerated per
+checkout, full of absolute paths) and `.unity-pipeline-*` (a running editor's
+pipeline port and eval token) are left out of the snapshot. A tracked
 directory among them (`.idea`, `Build`) costs its full size: git writes it,
 since it was not cloned.
 
@@ -144,6 +150,12 @@ A new worktree therefore has no `.csproj` or `.sln` until an editor has opened
 it. Do not copy them in from another checkout to get a command-line compile
 going: their `HintPath`s are absolute, so the compile links against that
 checkout's `Library`.
+
+Worktrees of the same repo that sit inside the project, such as Claude Code's
+default `.claude/worktrees/<name>`, are left out too (`seed` names them). A
+golden seeded by v0.3.5 or earlier holds a copy of each, and every new
+worktree keeps it, because `git clean` does not remove nested checkouts:
+re-seed with `seed --force`.
 
 `.uwt-keep` keeps untracked files such as build output a first open or a CI
 warmup would otherwise rebuild:
@@ -240,9 +252,25 @@ only move it to the first `git status` anyone runs there.
 
 Submodule directories in the snapshot carry the source's `.git` link, which is
 either broken in a new worktree or points at the source's own submodule
-repository, so `new` empties them. `--init-submodules` runs
-`git submodule update --init --recursive`; those bytes are written by git, not
-cloned.
+repository, so `new` empties them.
+
+`--init-submodules` clones them instead. Git keeps a linked worktree's
+submodule repositories in that worktree's own git dir
+(`.git/worktrees/<name>/modules/`), so a plain
+`git submodule update --init` fetches every submodule from its remote again
+and writes all of its files: twice its size per worktree, none of it shared.
+For each submodule, `new` clones the main checkout's repository, index
+included, into the worktree's git dir. It then links the snapshot's copy of the
+submodule's files to that repository and resets them to the commit the branch
+records. As for the worktree itself, the reset rewrites only files whose mtime
+or size differ from that index, and a status then checks the result. Nested
+submodules, and a commit the main checkout lacks, are left to
+`git submodule update`. It finds the nested repositories inside the cloned
+one, and fetches and checks out only what changed. A submodule the main
+checkout never initialised, one with an update mode other than `checkout`, or
+one whose repository is on another volume than the snapshot is emptied and
+left to git, as before. `submodules_cloned` in `new --json` counts the
+submodules whose repository and files were both cloned.
 
 In a monorepo, tracked files outside the project are written by git rather
 than cloned, so the subdirectory layout pays off when they are small.
@@ -263,10 +291,12 @@ checks the pid in `EditorInstance.json` and whether `ArtifactDB`,
 process. Only the second check is unfoolable, so it never depends on an
 optional tool: Windows uses a rename probe (Unity opens these files without
 `FILE_SHARE_DELETE`), Linux scans `/proc` for open descriptors and memory
-maps, macOS uses `lsof`, which is always present. `doctor` prints which one is
-in use. The Unity 6.6+ Data Store runs out of process and can outlive the
-editor for a few seconds. The interlock deliberately does not match process
-names.
+maps, macOS uses `lsof`, which ships with it. Where `lsof` is missing, `seed`,
+`hydrate` and `remove` refuse (`interlock_unavailable`) rather than skip the
+check. `doctor` prints which one is in use. The Unity 6.6+ Data Store runs out
+of process: on a normal close the editor stops it before exiting, and after a
+crash a watchdog ends it (at once on Windows, within about 15 s on macOS and
+Linux). The interlock deliberately does not match process names.
 
 ## ReFS dedup and the reference limit
 
