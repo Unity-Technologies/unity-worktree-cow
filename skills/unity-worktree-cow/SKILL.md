@@ -16,6 +16,8 @@ Read these beside this file only when they apply:
 
 - `PLASTIC.md`: before any command in a Unity Version Control (Plastic)
   workspace (a `.plastic` folder above the project).
+- `HOOKS.md`: when wiring uwt into a tool that makes worktrees, such as
+  Claude Code's `WorktreeCreate` hook or a Cursor or T3 Code setup script.
 - `TROUBLESHOOTING.md`: when a command fails or warns in a way the table
   below does not settle, or a worktree misbehaves.
 - `DETAILS.md`: measurements, internals and design rationale.
@@ -44,7 +46,7 @@ script's absolute path as `uwt`).
 | `hydrate [PATH] [--force] [--json]` | Clones the golden's `Library/` into a worktree. One that already has a `Library/` is left alone (exit 0); `--force` replaces it. Idempotent: fit for a worktree setup script. |
 | `list [PATH] [--json]` | Every worktree: branch, lock state, `Library/` origin (`uwt`, `other`, `none`), `foreign-build-state`. |
 | `measure [PATH...] [--by N] [--json]` | Private disk per worktree and the golden, by physical-block overlap. Read-only. |
-| `remove PATH [--force] [--delete-branch] [--json]` | `git worktree remove` behind the editor interlock. Dirty needs `--force`; locked needs `git worktree unlock`. `--delete-branch` deletes it only if it holds no work. Refuses the main worktree. |
+| `remove PATH [--force] [--delete-branch] [--json]` | `git worktree remove` behind the editor interlock. Dirty needs `--force`; locked needs `git worktree unlock`. Initialised submodules need no `--force` unless they hold changes, or commits on a branch or stash that are on no remote and not in the main checkout. `--delete-branch` deletes it only if it holds no work. Refuses the main worktree. |
 
 The checkout `seed` runs in, the golden and the worktrees share one volume.
 For worktrees on another volume than the repo's `.git`, set `UWT_CACHE_ROOT`
@@ -55,7 +57,7 @@ subdirectory works; one Unity project per repo.
 
 ## Exit codes and JSON
 
-`0` ok · `2` failure · `3` refused because an editor has the project open.
+`0` ok · `2` failure · `3` refused by the editor interlock.
 
 With `--json`, human output goes to stderr and stdout carries one record:
 `{"status":"ok","command":"new","value":{...}}` or
@@ -65,13 +67,14 @@ With `--json`, human output goes to stderr and stdout carries one record:
 |---|---|---|
 | `no_golden` | 2 | Run `seed` (editor closed). |
 | `editor_busy` | 3 | Ask the user to save and close that editor, then retry. |
+| `interlock_unavailable` | 3 | macOS without `lsof`: uwt cannot tell whether an editor has the project open. Ask the user to restore `lsof` (it ships with macOS). |
 | `unsupported_volume` | 2 | Stop; see Requirements. |
 | `different_volume` | 2 | Put the worktree on the golden's volume, or seed a golden on its volume (`UWT_CACHE_ROOT`, above). |
 | `other_project` | 2 | The golden is of another project path in this repo (one golden per repo). Re-seed from the project you want. |
 | `clone_copied` | 2 | A block hit ReFS's reference limit, usually from ReFS dedup; uwt rolled back. Re-seeding does not help. See `TROUBLESHOOTING.md`. |
 
 - `new`: `path`, `project`, `uwt`, `branch`, `head`, `seconds`, `verified`,
-  `submodules_uninitialized`, `kept`.
+  `submodules_uninitialized`, `submodules_cloned`, `kept`.
 - `hydrate`: `project`, `action` (`hydrated` or `kept`), `library` (`uwt` or
   `other`), `build_target`, `foreign_build_state` (empty when clean),
   `seconds`.
@@ -81,7 +84,8 @@ With `--json`, human output goes to stderr and stdout carries one record:
 
 - **Never close the editor yourself.** uwt refuses while an editor or its
   Data Store has the project open; `unity close` exits without saving. The
-  Data Store can outlive the editor by a few seconds: wait and retry.
+  Data Store stops with its editor, but after an editor crash on macOS or
+  Linux it can take about 15 s to go: wait and retry.
 - **Seed from a clean checkout near the target branches.** Worktrees are
   reset to their branch, so uncommitted edits in the seeded checkout do not
   carry over and their assets reimport in every worktree (`seed` warns). This
@@ -99,7 +103,9 @@ With `--json`, human output goes to stderr and stdout carries one record:
   `--inherit-untracked`. Paths listed in a committed `.uwt-keep` at the repo
   root (one per line, no globs) survive; `new` reads it from the target branch.
 - **Submodules stay uninitialised**; pass `--init-submodules` if the project
-  needs them (e.g. a vendored package).
+  needs them (e.g. a vendored package). It clones each submodule's repository
+  from the main checkout and its files from the snapshot; git fetches only a
+  submodule commit the main checkout does not have.
 - **Windows paths:** keep worktree roots short unless `LongPathsEnabled=1`;
   `doctor` and `new` warn.
 - **Case-folding volumes** (ReFS, APFS): `new` refuses a branch with paths
@@ -122,7 +128,8 @@ Per worktree:
 4. Have the user save and close the editor.
 5. `value.uwt remove value.path`. Plain `git worktree remove` works too with
    the editor closed: the `Library/` inside is ignored and does not make the
-   worktree dirty.
+   worktree dirty. It refuses a worktree with initialised submodules, though,
+   clean or not; `uwt remove` checks them for work and removes it.
 
 To check sharing, use `$uwt measure`. Free space, `du` and summed ReFS
 refcounts give wrong answers.

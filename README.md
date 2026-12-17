@@ -107,11 +107,13 @@ $uwt measure                 # private disk of every worktree and the golden
 
 `list`, `new`, `hydrate`, `remove` and `measure` take `--json` for agents: one record on stdout,
 human output on stderr. `new` is safe to run concurrently. `SKILL.md` has a
-recipe for one editor per worktree.
+recipe for one editor per worktree. `HOOKS.md` wires uwt into tools that make
+worktrees for agents: Claude Code's `WorktreeCreate` hook, and setup scripts
+in Cursor or T3 Code.
 
 One bash script, all platforms. On Windows it runs under Git Bash and uses
 robocopy for the clone. Exit codes: `0` ok · `2` failure · `3` refused because
-an editor is using the project.
+an editor is using the project, or (macOS without `lsof`) uwt cannot tell.
 
 ## Requirements
 
@@ -143,7 +145,8 @@ Dependencies are bash, git and coreutils, plus:
 
 In `skills/unity-worktree-cow/`, `SKILL.md` is what the agent loads: commands,
 the JSON contract, rules and requirements. The rest is read on demand:
-`PLASTIC.md` for Plastic workspaces, `TROUBLESHOOTING.md`, and `DETAILS.md`
+`PLASTIC.md` for Plastic workspaces, `HOOKS.md` for agent tools' worktree
+hooks and setup scripts, `TROUBLESHOOTING.md`, and `DETAILS.md`
 for measurements per project and Unity version, what is and is not cloned and
 why, how `new` works, the cost model, and how to measure sharing.
 
@@ -155,3 +158,8 @@ bash tests/run-tests.sh [ROOT]
 
 Synthetic fixtures, no Unity, seconds to run, on Windows (Git Bash), macOS and
 Linux. Point `ROOT` at a volume that block-clones to run every group.
+
+## Contributing
+
+Issues are welcome; pull requests are not accepted. See
+[CONTRIBUTING.md](CONTRIBUTING.md).

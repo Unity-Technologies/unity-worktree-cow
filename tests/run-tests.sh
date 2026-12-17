@@ -74,6 +74,12 @@ echo pkg > Library/PackageCache/com.x@abc/package.json
 echo '{"packages":{"com.x":{"fingerprint":"abc"}}}' > Library/PackageManager/install.db; echo sig > Library/PackageManager/Cache/sig
 echo dag > Library/Bee/x.dag; echo burst > Library/BurstCache/b.dll; echo dll > Library/ScriptAssemblies/a.dll
 echo idx > Library/Search/i.index; echo pipe > Library/Pipeline/p; echo sc > Library/ShaderCache/s.bin
+# A Multiplayer Play Mode virtual player: a nested project with its own Library,
+# whose Assets links to this checkout by absolute path (a junction on Windows,
+# which robocopy skips; a symlink elsewhere, which cp keeps).
+mkdir -p Library/VP/mppm0a1b2c3d/Library/Bee Library/VP/mppm0a1b2c3d/Packages Library/VP/mppm0a1b2c3d/Temp
+echo '{}' > Library/VP/MPPMVersion.json; echo dag > Library/VP/mppm0a1b2c3d/Library/Bee/x.dag
+[ "$WIN" = 1 ] || ln -s "$PROJ/Assets" Library/VP/mppm0a1b2c3d/Assets
 # The smallest EditorUserBuildSettings.asset uwt reads the build target from:
 # format 22, data at 64, a Unity 6 version string; then the active target
 # (13, Android), a platform GUID, the selected target, both groups and names.
@@ -84,6 +90,8 @@ echo '{"process_id":999999}' > Library/EditorInstance.json; : > Library/Artifact
 : > Temp/UnityLockfile; echo x > Foo.csproj
 git add -A && git commit -qm init && git branch keep HEAD || { echo "fixture: initial commit failed"; exit 2; }
 echo untracked > scratch.txt      # untracked, not ignored: must not survive `new`
+# What a running editor's pipeline server leaves at the project root.
+echo 4242 > .unity-pipeline-port; echo token > .unity-pipeline-eval-token
 
 # Can this ROOT clone? Decide once, from the tool's own probe.
 CLONES=0
@@ -117,6 +125,8 @@ if [ $CLONES = 1 ]; then
   check "tracked tree is in the golden"                  exists "$GD/Assets/Scenes/A.unity" "$GD/README.md"
   check "Temp, obj, .git are not"                        absent "$GD/Temp" "$GD/obj" "$GD/.git"
   check "generated .csproj is not"                       [ ! -e "$GD/Foo.csproj" ]
+  check "the pipeline server's port and eval token are not" \
+        absent "$GD/.unity-pipeline-port" "$GD/.unity-pipeline-eval-token"
   check "cloned: ArtifactDB, SourceAssetDB, DataStore, PackageCache, ShaderCache" \
         nonempty "$GD/Library/ArtifactDB" "$GD/Library/SourceAssetDB" "$GD/Library/DataStore/uds.db" \
                  "$GD/Library/PackageCache/com.x@abc/package.json" "$GD/Library/ShaderCache/s.bin"
@@ -124,6 +134,7 @@ if [ $CLONES = 1 ]; then
         nonempty "$GD/Library/PackageManager/install.db" "$GD/Library/PackageManager/Cache/sig"
   check "denied: Bee, BurstCache, ScriptAssemblies, Search" \
         absent "$GD/Library/Bee" "$GD/Library/BurstCache" "$GD/Library/ScriptAssemblies" "$GD/Library/Search"
+  check "denied: VP, the virtual players' nested projects" absent "$GD/Library/VP"
   check "never-files stripped: EditorInstance.json, *-lock, *.pid, Pipeline/" \
         absent "$GD/Library/EditorInstance.json" "$GD/Library/ArtifactDB-lock" "$GD/Library/burst.pid" "$GD/Library/Pipeline"
   check "source Library untouched (never-files still there)" exists "$PROJ/Library/EditorInstance.json" "$PROJ/Library/ArtifactDB-lock"
@@ -140,6 +151,30 @@ if [ $CLONES = 1 ]; then
     rm -f "$PROJ/dangling"
     uwt seed "$PROJ" --force >/dev/null 2>&1 || { echo "fixture: re-seed failed"; exit 2; }
   fi
+  # A worktree of this repo inside the project, where Claude Code puts its own
+  # (.claude/worktrees/<name>), with a Library; an untracked file beside it;
+  # and a nested repository that is not a worktree of this one (an embedded
+  # package checkout). Re-seeded without them so later groups see the fixture
+  # they expect.
+  NW="$PROJ/.claude/worktrees/nested-probe"
+  git -C "$PROJ" worktree add -q -b nested-probe "$NW" HEAD || { echo "fixture: nested worktree failed"; exit 2; }
+  mkdir -p "$NW/Library" "$PROJ/Packages/com.embedded" && echo lib > "$NW/Library/ArtifactDB" && echo note > "$PROJ/.claude/notes.txt" \
+    && git -C "$PROJ/Packages/com.embedded" init -q -b main && echo '{}' > "$PROJ/Packages/com.embedded/package.json" \
+    || { echo "fixture: nested fixtures failed"; exit 2; }
+  out="$(uwt seed "$PROJ" --force 2>&1)"; rc=$?
+  check "seed with a worktree nested in the project exits 0"       [ $rc = 0 ]
+  check "a worktree nested in the project is not in the snapshot" absent "$GD/.claude/worktrees/nested-probe"
+  check "seed names the nested worktree it left out"              grep -q 'nested-probe' <<<"$out"
+  check "files beside the nested worktree are in the snapshot"    exists "$GD/.claude/notes.txt"
+  check "a nested repository that is not a worktree still is"     exists "$GD/Packages/com.embedded/package.json"
+  out="$(cd "$PROJ" && bash "$UWT" new nested-probe-new --path "$ROOT/wt-nested" 2>&1)"; rc=$?
+  check "new from that golden exits 0"                             [ $rc = 0 ]
+  check "new carries no copy of the nested worktree"               absent "$ROOT/wt-nested/.claude/worktrees/nested-probe"
+  git -C "$PROJ" worktree remove --force "$ROOT/wt-nested" >/dev/null 2>&1
+  git -C "$PROJ" worktree remove --force "$NW" >/dev/null 2>&1
+  git -C "$PROJ" branch -D nested-probe nested-probe-new >/dev/null 2>&1
+  rm -rf "$ROOT/wt-nested" "$PROJ/.claude" "$PROJ/Packages/com.embedded"
+  uwt seed "$PROJ" --force >/dev/null 2>&1 || { echo "fixture: re-seed failed"; exit 2; }
 else
   check "seed refuses on a non-cloning volume with exit 2" [ $rc = 2 ]
   check "seed says why"                                    grep -qi 'cannot block-clone' <<<"$out"
@@ -224,6 +259,23 @@ fd=os.open(sys.argv[1],os.O_RDWR); m=mmap.mmap(fd,4096); os.close(fd); time.slee
 fi
 check "doctor names the open-file mechanism" bash -c "bash '$UWT' doctor '$PROJ' 2>&1 | grep -q 'open-file check:'"
 check "a dead pid in EditorInstance.json does not block" bash -c "bash '$UWT' seed '$PROJ' --force >/dev/null 2>&1; [ \$? != 3 ]"
+if [ "$(uname -s)" = Darwin ]; then
+  # Everything on PATH but lsof and fuser, where the check used to pass
+  # silently. Linked last entry first, so an earlier one wins a name.
+  NOLSOF="$ROOT/nolsof-bin"; rm -rf "$NOLSOF"; mkdir -p "$NOLSOF"
+  IFS=: read -ra path_dirs <<<"$PATH"
+  for ((i = ${#path_dirs[@]} - 1; i >= 0; i--)); do
+    [ -d "${path_dirs[i]}" ] && ln -sf "${path_dirs[i]}"/* "$NOLSOF"/ 2>/dev/null
+  done
+  rm -f "$NOLSOF/lsof" "$NOLSOF/fuser"
+  out="$(PATH="$NOLSOF" bash "$UWT" seed "$PROJ" --force 2>&1)"; rc=$?
+  check "without lsof, seed refuses (exit 3) rather than skip the check" [ $rc = 3 ]
+  check "and says it cannot tell"             grep -q 'lsof not found' <<<"$out"
+  check "and doctor says the check cannot run" bash -c "PATH='$NOLSOF' bash '$UWT' doctor '$PROJ' 2>&1 | grep -q 'open-file check: NONE'"
+  rm -rf "$NOLSOF"
+else
+  skip "seed without lsof: lsof is the check on macOS only (Linux scans /proc, Windows renames)"
+fi
 
 # ------------------------------------------------------------------ 4. new
 group "4. new"
@@ -261,6 +313,19 @@ if [ $CLONES = 1 ]; then
   for i in 1 2 3 4; do (cd "$PROJ" && bash "$UWT" new "feature/par$i" --path "$ROOT/wt-par$i" >"$ROOT/par$i.log" 2>&1; echo $? >"$ROOT/par$i.rc") & done; wait
   check "four concurrent news all exit 0"               bash -c "[ \"\$(cat '$ROOT'/par[1-4].rc | tr -d '\n')\" = 0000 ]"
   check "and all four are clean, hydrated worktrees"    bash -c "for i in 1 2 3 4; do [ -s '$ROOT/wt-par'\$i/Library/ArtifactDB ] && [ -z \"\$(git -C '$ROOT/wt-par'\$i status --porcelain)\" ] || exit 1; done"
+  # A failure here can depend on timing and may not reproduce: show each failed
+  # run's own output now, since CI keeps only this log.
+  for i in 1 2 3 4; do
+    if [ "$(cat "$ROOT/par$i.rc" 2>/dev/null)" != 0 ]; then
+      echo "    par$i exited $(cat "$ROOT/par$i.rc" 2>/dev/null || echo '?'), last lines of its output:"
+      tail -n 20 "$ROOT/par$i.log" 2>/dev/null | sed 's/^/      /'
+    elif [ ! -s "$ROOT/wt-par$i/Library/ArtifactDB" ]; then
+      echo "    par$i exited 0 but its Library has no ArtifactDB"
+    elif [ -n "$(git -C "$ROOT/wt-par$i" status --porcelain 2>/dev/null)" ]; then
+      echo "    par$i exited 0 but left these differences:"
+      git -C "$ROOT/wt-par$i" status --porcelain | head -n 10 | sed 's/^/      /'
+    fi
+  done
   if [ $WIN = 1 ] && [ "$(MSYS_NO_PATHCONV=1 reg query 'HKLM\SYSTEM\CurrentControlSet\Control\FileSystem' /v LongPathsEnabled 2>/dev/null | grep -oE '0x[0-9]+$')" != 0x1 ]; then
     # Just long enough that root + deepest golden file passes 259 characters.
     lp="$(sed -n 's/^longest_path=//p' "$GD.txt")"; wr="$(cygpath -w "$ROOT")"
@@ -356,6 +421,12 @@ if [ $CLONES = 1 ]; then
   rm "$ROOT/plain/Library/.uwt-hydration.txt"
   check "a Library uwt did not make is kept as 'other'" json_is "d['value']['action']=='kept' and d['value']['library']=='other'" <<<"$(uwt hydrate "$ROOT/plain" --json 2>/dev/null)"
   check "hydrate --force replaces"                    bash -c "echo junk > '$ROOT/plain/Library/JUNK'; bash '$UWT' hydrate '$ROOT/plain' --force >/dev/null 2>&1 && [ ! -e '$ROOT/plain/Library/JUNK' ]"
+  # A golden seeded before an entry joined the deny list still holds it; hydrate
+  # leaves it out all the same.
+  mkdir -p "$GD/Library/VP/mppm0a1b2c3d/Library/Bee" && echo dag > "$GD/Library/VP/mppm0a1b2c3d/Library/Bee/x.dag"
+  check "hydrate leaves out a denied entry an older golden holds" \
+        bash -c "bash '$UWT' hydrate '$ROOT/plain' --force >/dev/null 2>&1 && [ -s '$ROOT/plain/Library/ArtifactDB' ] && [ ! -e '$ROOT/plain/Library/VP' ]"
+  rm -rf "$GD/Library/VP"
   # A --force that cannot finish must leave the Library it was replacing. The
   # failures are forced from PATH: a probe that finds no clone, then a clone
   # that fails after the probe passed. On Windows also a clone that copies the
@@ -680,28 +751,41 @@ fi
 
 # ------------------------------------------------------------------ 10. submodules
 group "10. submodules"
-SUBR="$ROOT/subrepo"; SUPER="$ROOT/super"
-rm -rf "$SUBR" "$SUPER" "$ROOT"/wt-sub*
-git init -q "$SUBR" && git -C "$SUBR" config user.email t@t && git -C "$SUBR" config user.name t && git -C "$SUBR" config core.autocrlf false
-mkdir -p "$SUBR/Runtime" && echo pkg > "$SUBR/package.json" && echo code > "$SUBR/Runtime/a.cs"
-git -C "$SUBR" add -A && git -C "$SUBR" commit -qm sub
-mkdir -p "$SUPER/ProjectSettings" "$SUPER/Assets" "$SUPER/Library"
-git -C "$SUPER" init -q && git -C "$SUPER" config user.email t@t && git -C "$SUPER" config user.name t && git -C "$SUPER" config core.autocrlf false
-printf 'm_EditorVersion: 6000.7.0b1\n' > "$SUPER/ProjectSettings/ProjectVersion.txt"; echo a > "$SUPER/Assets/a.txt"
-printf '/Library/\n' > "$SUPER/.gitignore"
-head -c 300000 /dev/urandom > "$SUPER/Library/ArtifactDB"
+SUBR="$ROOT/subrepo"; SUBN="$ROOT/subnested"; SUPER="$ROOT/super"
+rm -rf "$SUBR" "$SUBN" "$SUPER" "$ROOT"/sub-away "$ROOT"/wt-sub*
 # file:// submodules are refused by default since git 2.38.1; allow them for
 # these commands and every git the tool starts.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always
+# The submodule (Packages/com.x) has one of its own (Native).
+git init -q -b sub-trunk "$SUBN" && git -C "$SUBN" config user.email t@t && git -C "$SUBN" config user.name t && git -C "$SUBN" config core.autocrlf false
+echo native > "$SUBN/n.txt" && git -C "$SUBN" add -A && git -C "$SUBN" commit -qm nested
+git init -q -b sub-trunk "$SUBR" && git -C "$SUBR" config user.email t@t && git -C "$SUBR" config user.name t && git -C "$SUBR" config core.autocrlf false
+mkdir -p "$SUBR/Runtime" && echo pkg > "$SUBR/package.json" && echo code > "$SUBR/Runtime/a.cs"
+git -C "$SUBR" submodule add -q "$SUBN" Native >/dev/null 2>&1
+git -C "$SUBR" add -A && git -C "$SUBR" commit -qm sub
+mkdir -p "$SUPER/ProjectSettings" "$SUPER/Assets" "$SUPER/Library"
+git -C "$SUPER" init -q -b super-trunk && git -C "$SUPER" config user.email t@t && git -C "$SUPER" config user.name t && git -C "$SUPER" config core.autocrlf false
+printf 'm_EditorVersion: 6000.7.0b1\n' > "$SUPER/ProjectSettings/ProjectVersion.txt"; echo a > "$SUPER/Assets/a.txt"
+printf '/Library/\n' > "$SUPER/.gitignore"
+head -c 300000 /dev/urandom > "$SUPER/Library/ArtifactDB"
 git -C "$SUPER" submodule add -q "$SUBR" Packages/com.x >/dev/null 2>&1
+git -C "$SUPER" submodule update -q --init --recursive >/dev/null 2>&1
 git -C "$SUPER" add -A && git -C "$SUPER" commit -qm init
 if [ $CLONES = 0 ]; then
   skip "submodules (needs a volume that block-clones)"
-elif [ ! -f "$SUPER/Packages/com.x/package.json" ]; then
+elif [ ! -f "$SUPER/Packages/com.x/package.json" ] || [ ! -f "$SUPER/Packages/com.x/Native/n.txt" ]; then
   fail "fixture: git could not add a file:// submodule (git $(git --version | sed 's/git version //'))"
 else
   cd "$SUPER"
+  mtime() { { stat -c %Y "$1" || stat -f %m "$1"; } 2>/dev/null; }
+  # A date git would never write, so a file that keeps it was cloned. The
+  # status records it in the main checkout's index, as any status there would.
+  touch -t 200201010000 "$SUPER/Packages/com.x/package.json"; git -C "$SUPER/Packages/com.x" status -s >/dev/null
+  # An untracked file in the snapshot's copy of the submodule, gone from the
+  # main checkout after seeding.
+  echo junk > "$SUPER/Packages/com.x/junk.tmp"
   uwt seed >/dev/null 2>&1
+  rm -f "$SUPER/Packages/com.x/junk.tmp"
   out="$(uwt new feat/s --path "$ROOT/wt-sub" --json 2>/dev/null)"; rc=$?
   check "new with a submodule exits 0"                 [ $rc = 0 ]
   check "the submodule is left empty, as git worktree add leaves it" \
@@ -709,12 +793,106 @@ else
   check "and reported as uninitialised"                json_is 'd["value"]["submodules_uninitialized"]==1' <<<"$out"
   check "the worktree is clean"                        bash -c "[ -z \"\$(git -C '$ROOT/wt-sub' status --porcelain)\" ]"
   check "the source's submodule is untouched"          nonempty "$SUPER/Packages/com.x/package.json" "$SUPER/Packages/com.x/.git"
-  check "--init-submodules checks it out in the worktree" \
-        bash -c "bash '$UWT' new feat/s2 --path '$ROOT/wt-sub2' --init-submodules >/dev/null 2>&1 && [ -s '$ROOT/wt-sub2/Packages/com.x/Runtime/a.cs' ]"
-  check "its submodule repo is the worktree's own, not the source's" \
-        bash -c "[ \"\$(git -C '$ROOT/wt-sub2/Packages/com.x' rev-parse --absolute-git-dir)\" != \"\$(git -C '$SUPER/Packages/com.x' rev-parse --absolute-git-dir)\" ]"
+  # submodule.recurse=true would have reset populate the empty directory with
+  # a link to a repository the worktree does not have, and fail.
+  git -C "$SUPER" config submodule.recurse true
+  out="$(uwt new feat/s-recurse --path "$ROOT/wt-sub-recurse" --json 2>/dev/null)"; rc=$?
+  git -C "$SUPER" config --unset submodule.recurse
+  check "a configured submodule.recurse=true does not break new" \
+        bash -c "[ $rc = 0 ] && [ -z \"\$(git -C '$ROOT/wt-sub-recurse' status --porcelain)\" ]"
+  # Both remotes gone: whatever --init-submodules needs, it does not fetch.
+  mkdir -p "$ROOT/sub-away" && mv "$SUBR" "$SUBN" "$ROOT/sub-away/"
+  out="$(uwt new feat/s2 --path "$ROOT/wt-sub2" --init-submodules --json 2>/dev/null)"; rc=$?
+  mv "$ROOT/sub-away/subrepo" "$ROOT/sub-away/subnested" "$ROOT/"
+  S2="$ROOT/wt-sub2/Packages/com.x"
+  check "--init-submodules checks it out with its remotes gone" \
+        bash -c "[ $rc = 0 ] && [ -s '$S2/Runtime/a.cs' ]"
+  check "and reports it cloned"                        json_is 'd["value"]["submodules_cloned"]==1 and d["value"]["submodules_uninitialized"]==0' <<<"$out"
+  check "its files are the snapshot's clones: an old mtime survives" \
+        [ "$(mtime "$S2/package.json")" = "$(mtime "$SUPER/Packages/com.x/package.json")" ]
+  check "its repository is in the worktree's own git dir, not the source's" \
+        bash -c "[ \"\$(git -C '$S2' rev-parse --absolute-git-dir)\" -ef \"\$(git -C '$ROOT/wt-sub2' rev-parse --path-format=absolute --git-path modules/Packages/com.x)\" ]"
+  check "it is on the recorded commit, clean, without the snapshot's untracked file" \
+        bash -c "[ \"\$(git -C '$S2' rev-parse HEAD)\" = \"\$(git -C '$SUPER' rev-parse HEAD:Packages/com.x)\" ] && [ -z \"\$(git -C '$S2' status --porcelain)\" ] && [ ! -e '$S2/junk.tmp' ]"
+  check "its own submodule is checked out from a repository inside the cloned one" \
+        bash -c "[ -s '$S2/Native/n.txt' ] && [ \"\$(git -C '$S2/Native' rev-parse --absolute-git-dir)\" -ef \"\$(git -C '$S2' rev-parse --path-format=absolute --git-path modules/Native)\" ]"
+  check "the worktree is clean"                        bash -c "[ -z \"\$(git -C '$ROOT/wt-sub2' status --porcelain)\" ]"
   check "a status in the worktree's submodule leaves the source's clean" \
-        bash -c "echo x >> '$ROOT/wt-sub2/Packages/com.x/package.json'; [ -z \"\$(git -C '$SUPER/Packages/com.x' status --porcelain)\" ]"
+        bash -c "echo x >> '$S2/package.json'; [ -z \"\$(git -C '$SUPER/Packages/com.x' status --porcelain)\" ]"
+  # A branch that moves the submodule to a commit the main checkout lacks.
+  echo code2 > "$SUBR/Runtime/a.cs" && git -C "$SUBR" commit -qam far && far="$(git -C "$SUBR" rev-parse HEAD)"
+  ix="$ROOT/sub-far.index"; rm -f "$ix"
+  GIT_INDEX_FILE="$ix" git -C "$SUPER" read-tree HEAD \
+    && GIT_INDEX_FILE="$ix" git -C "$SUPER" update-index --cacheinfo "160000,$far,Packages/com.x" \
+    && git -C "$SUPER" branch sub-far "$(git -C "$SUPER" commit-tree "$(GIT_INDEX_FILE="$ix" git -C "$SUPER" write-tree)" -p HEAD -m far)"
+  rm -f "$ix"
+  out="$(uwt new sub-far --path "$ROOT/wt-sub3" --init-submodules --verify --json 2>/dev/null)"; rc=$?
+  S3="$ROOT/wt-sub3/Packages/com.x"
+  check "a submodule commit the main checkout lacks is fetched and checked out" \
+        bash -c "[ $rc = 0 ] && [ \"\$(git -C '$S3' rev-parse HEAD)\" = $far ] && [ \"\$(cat '$S3/Runtime/a.cs')\" = code2 ] && [ -z \"\$(git -C '$S3' status --porcelain)\" ]"
+  check "over the snapshot's clones: an unchanged file keeps its old mtime" \
+        [ "$(mtime "$S3/package.json")" = "$(mtime "$SUPER/Packages/com.x/package.json")" ]
+  check "and it is reported cloned"                    json_is 'd["value"]["submodules_cloned"]==1' <<<"$out"
+  # update = none: git leaves the submodule alone, and so does uwt.
+  git -C "$SUPER" config submodule.Packages/com.x.update none
+  out="$(uwt new feat/s4 --path "$ROOT/wt-sub4" --init-submodules --json 2>/dev/null)"; rc=$?
+  git -C "$SUPER" config --unset submodule.Packages/com.x.update
+  check "a submodule with update = none is left empty, not cloned" \
+        bash -c "[ $rc = 0 ] && [ -z \"\$(ls -A '$ROOT/wt-sub4/Packages/com.x')\" ]"
+  check "and is not reported cloned"                   json_is 'd["value"]["submodules_cloned"]==0' <<<"$out"
+  check "the main checkout's submodule is on its commit and clean" \
+        bash -c "[ \"\$(git -C '$SUPER/Packages/com.x' rev-parse HEAD)\" = \"\$(git -C '$SUPER' rev-parse HEAD:Packages/com.x)\" ] && [ -z \"\$(git -C '$SUPER' status --porcelain)\" ]"
+  # remove: git refuses any worktree whose git dir holds submodule
+  # repositories, clean or not. uwt checks what would be lost, then forces.
+  check "remove refuses a change inside a submodule, and keeps it" \
+        bash -c "bash '$UWT' remove '$ROOT/wt-sub2' >/dev/null 2>&1; [ \$? = 2 ] && [ \"\$(tail -1 '$S2/package.json')\" = x ]"
+  smods() { git -C "$1" rev-parse --path-format=absolute --git-path modules; }
+  subrm_new() { uwt new "feat/subrm-$1" --path "$ROOT/wt-subrm-$1" --init-submodules >/dev/null 2>&1 \
+                  && [ -s "$ROOT/wt-subrm-$1/Packages/com.x/package.json" ] || fail "fixture: new --init-submodules for wt-subrm-$1"; }
+  subrm_new clean; m_clean="$(smods "$ROOT/wt-subrm-clean")"
+  check "remove of a clean worktree with an initialised submodule needs no --force" \
+        bash -c "bash '$UWT' remove '$ROOT/wt-subrm-clean' >/dev/null 2>&1 && [ ! -e '$ROOT/wt-subrm-clean' ]"
+  check "and its submodule repository goes with it" absent "$m_clean"
+  subrm_new local
+  ( cd "$ROOT/wt-subrm-local/Packages/com.x" && git checkout -q -b mine && echo y > y.txt && git add y.txt \
+      && git -c user.email=t@t -c user.name=t commit -qm mine && git checkout -q - ) 2>/dev/null || fail "fixture: a local commit in wt-subrm-local"
+  out="$(uwt remove "$ROOT/wt-subrm-local" 2>&1)"; rc=$?
+  check "remove refuses a submodule commit that exists nowhere else, on a branch HEAD has left" \
+        bash -c "[ $rc = 2 ] && [ -d '$ROOT/wt-subrm-local/Packages/com.x' ]"
+  check "the refusal names the submodule and the branch" grep -q 'Packages/com.x .*branch mine' <<<"$out"
+  m_local="$(smods "$ROOT/wt-subrm-local")"
+  check "remove --force still removes it all" \
+        bash -c "bash '$UWT' remove '$ROOT/wt-subrm-local' --force >/dev/null 2>&1 && [ ! -e '$ROOT/wt-subrm-local' ] && [ ! -e '$m_local' ]"
+  subrm_new nested
+  ( cd "$ROOT/wt-subrm-nested/Packages/com.x/Native" && git checkout -q -b deep && echo d > d.txt && git add d.txt \
+      && git -c user.email=t@t -c user.name=t commit -qm deep && git checkout -q - ) 2>/dev/null || fail "fixture: a local commit in wt-subrm-nested"
+  out="$(uwt remove "$ROOT/wt-subrm-nested" 2>&1)"; rc=$?
+  check "remove refuses a local-only commit in a nested submodule, and names it" \
+        bash -c "[ $rc = 2 ] && [ -d '$ROOT/wt-subrm-nested/Packages/com.x/Native' ] && grep -q 'Packages/com.x/Native .*branch deep' <<<\"\$1\"" _ "$out"
+  uwt remove "$ROOT/wt-subrm-nested" --force >/dev/null 2>&1
+  subrm_new stash
+  ( cd "$ROOT/wt-subrm-stash/Packages/com.x" && echo z >> package.json && git -c user.email=t@t -c user.name=t stash -q ) 2>/dev/null \
+    || fail "fixture: a stash in wt-subrm-stash"
+  check "remove refuses a stash in a submodule" \
+        bash -c "bash '$UWT' remove '$ROOT/wt-subrm-stash' >/dev/null 2>&1; [ \$? = 2 ] && [ -d '$ROOT/wt-subrm-stash' ]"
+  uwt remove "$ROOT/wt-subrm-stash" --force >/dev/null 2>&1
+  # A branch the main checkout's copy also holds is not lost with the worktree.
+  ( cd "$SUPER/Packages/com.x" && git checkout -q -b subrm-shared && echo s > s.txt && git add s.txt \
+      && git -c user.email=t@t -c user.name=t commit -qm shared && git checkout -q - ) 2>/dev/null || fail "fixture: a local branch in the source's submodule"
+  subrm_new shared
+  git -C "$ROOT/wt-subrm-shared/Packages/com.x" rev-parse -q --verify refs/heads/subrm-shared >/dev/null \
+    || fail "fixture: wt-subrm-shared's submodule repository lacks the main checkout's branch"
+  check "a submodule branch the main checkout's copy also holds does not block remove" \
+        bash -c "bash '$UWT' remove '$ROOT/wt-subrm-shared' >/dev/null 2>&1 && [ ! -e '$ROOT/wt-subrm-shared' ]"
+  subrm_new deinit
+  git -C "$ROOT/wt-subrm-deinit" submodule deinit -q --all || fail "fixture: submodule deinit in wt-subrm-deinit"
+  check "remove of a worktree with a deinitialised submodule needs no --force" \
+        bash -c "bash '$UWT' remove '$ROOT/wt-subrm-deinit' >/dev/null 2>&1 && [ ! -e '$ROOT/wt-subrm-deinit' ]"
+  subrm_new lock
+  git -C "$SUPER" worktree lock "$ROOT/wt-subrm-lock" || fail "fixture: lock wt-subrm-lock"
+  check "a locked worktree with a submodule is still refused" \
+        bash -c "bash '$UWT' remove '$ROOT/wt-subrm-lock' >/dev/null 2>&1; [ \$? = 2 ] && [ -d '$ROOT/wt-subrm-lock/Packages/com.x' ]"
+  git -C "$SUPER" worktree unlock "$ROOT/wt-subrm-lock"; uwt remove "$ROOT/wt-subrm-lock" >/dev/null 2>&1
 fi
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 

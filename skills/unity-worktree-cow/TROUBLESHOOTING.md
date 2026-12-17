@@ -21,8 +21,10 @@ uwt checks and rolls back.
 ## The editor interlock
 
 - **`seed` refuses but the editor is closed**: the Unity 6.6+ Data Store
-  (`Unity.DataStore`) can outlive the editor for a few seconds; on Windows
-  check `tasklist | findstr DataStore` and retry.
+  (`Unity.DataStore`) stops when its editor closes. After an editor crash a
+  watchdog ends it, at once on Windows and within about 15 s on macOS and
+  Linux, so wait and retry. One still running long after that (on Windows,
+  `tasklist | findstr DataStore`) was left behind.
   If it is genuinely orphaned (no editor anywhere), ending it is safe: its
   state lives in `Library/DataStore/`.
 - **`doctor` says no live editor while a `unity.exe` process is running**:
